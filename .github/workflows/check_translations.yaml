@@ -10,6 +10,7 @@ on:
 
 env:
   python_version: 3.12
+  node_version: 24
 
 permissions:
   contents: read
@@ -36,9 +37,10 @@ jobs:
           persist-credentials: false
 
       - name: Environment Setup
-        uses: ./.github/actions/setup
+        uses: $/.github/actions/setup
         with:
           install: true
+          npm: true
           apt-dependency: gettext
       - name: Test Translations
         run: invoke dev.translate

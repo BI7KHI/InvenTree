@@ -239,6 +239,32 @@ export function useBuildOrderOutputFields({
   }, [quantity, batchGenerator.result, serialGenerator.result, trackable]);
 }
 
+/*
+ * Field definitions for the common stock auto-allocation options.
+ * These match the BuildAllocationOptionsSerializer on the server.
+ *
+ * Shared between the "auto allocate" form and the "complete build outputs" form.
+ */
+function buildAllocationOptionsFields({
+  tracked = false
+}: {
+  tracked?: boolean;
+} = {}): ApiFormFieldSet {
+  return {
+    location: {},
+    exclude_location: {},
+    interchangeable: {
+      hidden: tracked
+    },
+    substitutes: {},
+    optional_items: {
+      hidden: tracked,
+      value: tracked ? false : undefined
+    },
+    stock_sort_by: {}
+  };
+}
+
 export function useBuildAutoAllocateFields({
   item_type
 }: {
@@ -246,23 +272,16 @@ export function useBuildAutoAllocateFields({
 }): ApiFormFieldSet {
   return useMemo(() => {
     return {
-      location: {},
-      exclude_location: {},
+      ...buildAllocationOptionsFields({ tracked: item_type === 'tracked' }),
       item_type: {
         value: item_type,
         hidden: true
       },
-      interchangeable: {
-        hidden: item_type === 'tracked'
-      },
-      substitutes: {},
-      optional_items: {
-        hidden: item_type === 'tracked',
-        value: item_type === 'tracked' ? false : undefined
-      },
-      stock_sort_by: {},
       build_lines: {
         hidden: true
+      },
+      quantity: {
+        hidden: item_type !== 'untracked'
       }
     };
   }, [item_type]);
@@ -304,32 +323,30 @@ function BuildOutputFormRow({
   }, [props, record]);
 
   return (
-    <>
-      <Table.Tr>
+    <Table.Tr>
+      <Table.Td>
+        <RenderPartColumn part={record.part_detail} />
+      </Table.Td>
+      <Table.Td>{stockItemColumn}</Table.Td>
+      {withQuantityColumn && (
         <Table.Td>
-          <RenderPartColumn part={record.part_detail} />
+          <TableFieldErrorWrapper props={props} errorKey='output'>
+            {quantityColumn}
+          </TableFieldErrorWrapper>
         </Table.Td>
-        <Table.Td>{stockItemColumn}</Table.Td>
-        {withQuantityColumn && (
-          <Table.Td>
-            <TableFieldErrorWrapper props={props} errorKey='output'>
-              {quantityColumn}
-            </TableFieldErrorWrapper>
-          </Table.Td>
-        )}
-        <Table.Td>{record.batch}</Table.Td>
-        <Table.Td>
-          <StatusRenderer
-            status={record.custom_status_key || record.status}
-            fallbackStatus={record.status}
-            type={ModelType.stockitem}
-          />{' '}
-        </Table.Td>
-        <Table.Td style={{ width: '1%', whiteSpace: 'nowrap' }}>
-          <RemoveRowButton onClick={() => props.removeFn(props.rowId)} />
-        </Table.Td>
-      </Table.Tr>
-    </>
+      )}
+      <Table.Td>{record.batch}</Table.Td>
+      <Table.Td>
+        <StatusRenderer
+          status={record.custom_status_key || record.status}
+          fallbackStatus={record.status}
+          type={ModelType.stockitem}
+        />{' '}
+      </Table.Td>
+      <Table.Td style={{ width: '1%', whiteSpace: 'nowrap' }}>
+        <RemoveRowButton onClick={() => props.removeFn(props.rowId)} />
+      </Table.Td>
+    </Table.Tr>
   );
 }
 
@@ -345,6 +362,9 @@ export function useCompleteBuildOutputsForm({
   onFormSuccess: (response: any) => void;
 }) {
   const [location, setLocation] = useState<number | null>(null);
+
+  // Optionally auto-allocate untracked stock when completing outputs
+  const [autoAllocate, setAutoAllocate] = useState<boolean>(false);
 
   useEffect(() => {
     if (location) {
@@ -400,15 +420,59 @@ export function useCompleteBuildOutputsForm({
       notes: {},
       accept_incomplete_allocation: {
         hidden: !hasTrackedItems
+      },
+      auto_allocate_stock: {
+        value: autoAllocate,
+        onValueChange: (value: any) => {
+          setAutoAllocate(!!value);
+        }
+      },
+      // Auto-allocation options are only shown if auto-allocation is enabled
+      allocation_options: {
+        field_type: 'nested object',
+        hidden: !autoAllocate,
+        children: (() => {
+          const options = buildAllocationOptionsFields();
+
+          // Default values match the "auto allocate" form
+          options.location.value = build.take_from;
+          options.interchangeable.value = true;
+          options.substitutes.value = true;
+          options.optional_items.value = false;
+
+          return {
+            ...options,
+            allow_over_allocation: {
+              value: false
+            }
+          };
+        })()
       }
     };
-  }, [location, outputs, hasTrackedItems]);
+  }, [location, outputs, hasTrackedItems, autoAllocate, build.take_from]);
+
+  const preFormContent = useMemo(() => {
+    if (!autoAllocate) {
+      return undefined;
+    }
+
+    return (
+      <Alert color='orange' title={t`Auto Allocate Stock`}>
+        <Text>{t`Untracked stock will be automatically allocated to this build order for the completed quantity.`}</Text>
+        <Text>{t`If stock has already been allocated for these build outputs, this may result in over-allocation.`}</Text>
+      </Alert>
+    );
+  }, [autoAllocate]);
 
   return useCreateApiFormModal({
     url: apiUrl(ApiEndpoints.build_output_complete, build.pk),
     method: 'POST',
     title: t`Complete Build Outputs`,
     fields: buildOutputCompleteFields,
+    onOpen: () => {
+      setAutoAllocate(false);
+    },
+    preFormContent: preFormContent,
     onFormSuccess: onFormSuccess,
     successMessage: null,
     size: '80%'
@@ -808,10 +872,10 @@ export function useAllocateStockToBuildForm({
 function BuildConsumeItemRow({
   props,
   record
-}: {
+}: Readonly<{
   props: TableFieldRowProps;
   record: any;
-}) {
+}>) {
   const [quantity, setQuantity] = useState<number>(props.item?.quantity ?? 0);
 
   return (
@@ -907,10 +971,10 @@ export function useConsumeBuildItemsForm({
 function BuildConsumeLineRow({
   props,
   record
-}: {
+}: Readonly<{
   props: TableFieldRowProps;
   record: any;
-}) {
+}>) {
   const allocated: number = record.allocatedQuantity ?? record.allocated;
   const required: number = record.requiredQuantity ?? record.required;
   const remaining: number = Math.max(0, required - record.consumed);

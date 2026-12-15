@@ -1,4 +1,3 @@
-
 ---
 title: Sales Orders
 ---
@@ -95,6 +94,9 @@ After shipments were created, user can either:
 * Create a build order for that part to cover the quantity of the sales order (click on {{ icon("tools") }} button)
 
 During the allocation process, user is required to select the desired shipment that will contain the stock items.
+
+!!! info "Variant Stock"
+    If the line item references a [template part](../part/template.md), stock items for any variant of that part can also be allocated against the line item. Stock for a different [revision](../part/revision.md) of the part cannot be allocated.
 
 ### Auto Allocate Stock
 
@@ -264,6 +266,10 @@ A unique number for the shipment, used to identify each shipment within a sales 
 
 A shipping address can be optionally specified for an individual shipment. If not specified, the [shipping address assigned to the sales order](#sales-order-address) will be used.
 
+#### Shipment Contact
+
+An optional point of contact for the shipment (for example, the person receiving the delivery). The contact must be one of the [contacts](../concepts/company.md#contacts) assigned to the [customer](./customer.md) linked to the sales order.
+
 #### Tracking Number
 
 An optional field used to store tracking number information for the shipment.
@@ -287,6 +293,7 @@ The following [global settings](../settings/global.md) are available for sales o
 
 | Name | Description | Default | Units |
 | ---- | ----------- | ------- | ----- |
+{{ globalsetting("SALESORDER_ENABLED") }}
 {{ globalsetting("SALESORDER_REFERENCE_PATTERN") }}
 {{ globalsetting("SALESORDER_REQUIRE_RESPONSIBLE") }}
 {{ globalsetting("SALESORDER_DEFAULT_SHIPMENT") }}

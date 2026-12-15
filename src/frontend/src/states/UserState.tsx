@@ -4,10 +4,13 @@ import { ApiEndpoints } from '@lib/enums/ApiEndpoints';
 import type { ModelType } from '@lib/enums/ModelType';
 import { UserPermissions, type UserRoles } from '@lib/enums/Roles';
 import { apiUrl } from '@lib/functions/Api';
-import type { UserProps, UserStateProps } from '@lib/types/User';
+import type { SettingsStateProps } from '@lib/types/Settings';
+import type { UserProps, UserStateProps, UserTips } from '@lib/types/User';
 import { api, setApiDefaults } from '../App';
 import { clearCsrfCookie } from '../functions/auth';
+import { useModelFeatureState } from './ModelFeatureState';
 import { useServerApiState } from './ServerApiState';
+import { useGlobalSettingsState } from './SettingsStates';
 
 /**
  * Global user information state, using Zustand manager
@@ -15,6 +18,15 @@ import { useServerApiState } from './ServerApiState';
 export const useUserState = create<UserStateProps>((set, get) => ({
   user: undefined,
   is_authed: false,
+  done_tips: null,
+  setTips: (tips: UserTips[] | null) => {
+    const done_tips =
+      tips?.filter((tip) => tip.finished === true).map((tip) => tip.tip_id) ??
+      null;
+    const user = get().user as UserProps;
+    user.tips = tips;
+    set({ done_tips: done_tips, user: user });
+  },
   setAuthenticated: (authed = true) => {
     set({ is_authed: authed });
     setApiDefaults();
@@ -32,7 +44,13 @@ export const useUserState = create<UserStateProps>((set, get) => ({
       return user?.username ?? '';
     }
   },
-  setUser: (newUser: UserProps | undefined) => set({ user: newUser }),
+  setUser: (newUser: UserProps | undefined) => {
+    const done_tips =
+      newUser?.tips
+        ?.filter((tip) => tip.finished === true)
+        .map((tip) => tip.tip_id) ?? null;
+    set({ user: newUser, done_tips: done_tips });
+  },
   getUser: () => get().user,
   clearUserState: () => {
     set({ user: undefined, is_authed: false });
@@ -102,6 +120,7 @@ export const useUserState = create<UserStateProps>((set, get) => ({
       username: response.data.username,
       groups: response.data.groups,
       profile: response.data.profile,
+      tips: response.data.tips,
       roles: response.data?.roles ?? {},
       permissions: response.data?.permissions ?? {},
       is_staff: response.data?.is_staff ?? false,
@@ -153,6 +172,24 @@ export const useUserState = create<UserStateProps>((set, get) => ({
   },
   hasViewRole: (role: UserRoles) => {
     return get().checkUserRole(role, UserPermissions.view);
+  },
+  hasViewVisible: (
+    role: UserRoles,
+    setting_name?: string,
+    globalSettings?: SettingsStateProps
+  ) => {
+    if (!get().hasViewRole(role)) {
+      return false;
+    }
+
+    // use provided setting_name and settings-array
+    const viewSettingKey =
+      setting_name ?? useModelFeatureState.getState().getRoleSetting(role);
+    if (!viewSettingKey) {
+      return true;
+    }
+    const settings = globalSettings ?? useGlobalSettingsState.getState();
+    return settings.isSet(viewSettingKey);
   },
   checkUserPermission: (model: ModelType, permission: UserPermissions) => {
     // Check if the user has the specified permission for the specified model

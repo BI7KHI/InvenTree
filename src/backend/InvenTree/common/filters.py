@@ -45,9 +45,11 @@ def determine_content_type(content_type: str | int | None) -> ContentType | None
     # First, try to resolve the content type via a PK value
     try:
         content_type_id = int(content_type)
-        ct = ContentType.objects.get_for_id(content_type_id)
+        return ContentType.objects.get_for_id(content_type_id)
     except (ValueError, ContentType.DoesNotExist):
         ct = None
+
+    content_type = str(content_type)
 
     if len(content_type.split('.')) == 2:
         # Next, try to resolve the content type via app_label.model_name
@@ -145,7 +147,7 @@ def filter_parameters_by_value(
     Notes:
     - Parts which do not have a value for the given parameter are excluded.
     """
-    from common.models import ParameterTemplate
+    from common.models import Parameter, ParameterTemplate
 
     # Ensure that the provided function is valid
     if func and func not in PARAMETER_FILTER_OPERATORS:
@@ -192,39 +194,62 @@ def filter_parameters_by_value(
     # Some filters are only applicable to string values
     text_only = any([func in ['icontains'], value_numeric is None])
 
+    # Query for 'numeric' value - this has priority over 'string' value
+    data_numeric = {'data_numeric__isnull': False}
+
+    if not text_only:
+        # Numeric values may be the result of unit conversion,
+        # so comparisons must account for floating point error
+        value_min, value_max = InvenTree.conversion.numeric_range(value_numeric)
+
+        match func:
+            case 'gt':
+                data_numeric['data_numeric__gt'] = value_max
+            case 'gte':
+                data_numeric['data_numeric__gte'] = value_min
+            case 'lt':
+                data_numeric['data_numeric__lt'] = value_min
+            case 'lte':
+                data_numeric['data_numeric__lte'] = value_max
+            case _:
+                data_numeric['data_numeric__range'] = (value_min, value_max)
+
+    query_numeric = Q(**data_numeric)
+
     # Ensure the function starts with a double underscore
     if func and not func.startswith('__'):
         func = f'__{func}'
 
-    # Query for 'numeric' value - this has priority over 'string' value
-    data_numeric = {
-        'parameters_list__template': template,
-        'parameters_list__data_numeric__isnull': False,
-        f'parameters_list__data_numeric{func}': value_numeric,
-    }
-
-    query_numeric = Q(**data_numeric)
-
     # Query for 'string' value
-    data_text = {
-        'parameters_list__template': template,
-        f'parameters_list__data{func}': str(value),
-    }
+    data_text = {f'data{func}': str(value)}
 
     if not text_only:
-        data_text['parameters_list__data_numeric__isnull'] = True
+        data_text['data_numeric__isnull'] = True
 
     query_text = Q(**data_text)
 
     # Combine the queries based on whether we are filtering by text or numeric value
     q = query_text if text_only else query_text | query_numeric
 
+    # Use a correlated EXISTS subquery (rather than joining against the
+    # parameters_list relation and calling .distinct()).
+    # A DISTINCT query forces the database to evaluate every annotation
+    # on every matching row (and again for the pagination COUNT query),
+    # which is very expensive for heavily annotated querysets (e.g. Part).
+    # The (model_type, model_id, template) unique index makes this lookup cheap.
+    matching_parameters = Parameter.objects.filter(
+        q,
+        template=template,
+        model_type=ContentType.objects.get_for_model(queryset.model),
+        model_id=OuterRef('pk'),
+    )
+
     # Special handling for the '__ne' (not equal) operator
     # In this case, we want the *opposite* of the above queries
     if invert:
-        return queryset.exclude(q).distinct()
+        return queryset.exclude(Exists(matching_parameters))
     else:
-        return queryset.filter(q).distinct()
+        return queryset.filter(Exists(matching_parameters))
 
 
 def filter_parametric_data(queryset: QuerySet, parameters: dict[str, str]) -> QuerySet:
@@ -422,7 +447,7 @@ def enable_parameters_filter():
             'parameters_list',
             'parameters_list__model_type',
             'parameters_list__updated_by',
-            'parameters_list__template',
+            'parameters_list__template__model_type',
         ],
     )
 

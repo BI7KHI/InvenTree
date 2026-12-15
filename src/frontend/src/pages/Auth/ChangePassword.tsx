@@ -11,7 +11,7 @@ import {
   Text
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { handleChangePassword } from '../../functions/auth';
 import { useUserState } from '../../states/UserState';
 import { Wrapper } from './Layout';
@@ -46,6 +46,7 @@ export default function Set_Password() {
           label={t`Current Password`}
           description={t`Enter your current password`}
           {...simpleForm.getInputProps('current_password')}
+          autoComplete='current-password'
         />
         <PasswordInput
           required
@@ -53,6 +54,7 @@ export default function Set_Password() {
           label={t`New Password`}
           description={t`Enter your new password`}
           {...simpleForm.getInputProps('new_password1')}
+          autoComplete='new-password'
         />
         <PasswordInput
           required

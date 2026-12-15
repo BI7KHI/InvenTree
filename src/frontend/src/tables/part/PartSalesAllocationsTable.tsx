@@ -2,7 +2,7 @@ import { t } from '@lingui/core/macro';
 import { Group, Text } from '@mantine/core';
 import type { DataTableRowExpansionProps } from 'mantine-datatable';
 import { useCallback, useMemo } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 
 import { ProgressBar } from '@lib/components/ProgressBar';
 import { ApiEndpoints } from '@lib/enums/ApiEndpoints';
@@ -91,7 +91,7 @@ export default function PartSalesAllocationsTable({
           title: t`View Sales Order`,
           modelType: ModelType.salesorder,
           modelId: record.order,
-          hidden: !user.hasViewRole(UserRoles.sales_order),
+          hidden: !user.hasViewVisible(UserRoles.sales_order),
           navigate: navigate
         })
       ];

@@ -14,7 +14,6 @@ import {
   IconQrcode,
   IconServerCog,
   IconShoppingCart,
-  IconTransfer,
   IconTruckDelivery
 } from '@tabler/icons-react';
 import { useMemo } from 'react';
@@ -48,10 +47,12 @@ export default function SystemSettings() {
               keys={[
                 'INVENTREE_BASE_URL',
                 'INVENTREE_COMPANY_NAME',
+                'INVENTREE_DEFAULT_INTERNAL_COMPANY',
                 'INVENTREE_INSTANCE',
                 'INVENTREE_INSTANCE_TITLE',
                 'INVENTREE_INSTANCE_ID',
                 'INVENTREE_ANNOUNCE_ID',
+                'INVENTREE_LINK_PROOF',
                 'INVENTREE_SHOW_SUPERUSER_BANNER',
                 'INVENTREE_SHOW_ADMIN_BANNER',
                 'INVENTREE_RESTRICT_ABOUT',
@@ -116,7 +117,6 @@ export default function SystemSettings() {
           <GlobalSettingList
             keys={[
               'BARCODE_ENABLE',
-              'BARCODE_INPUT_DELAY',
               'BARCODE_WEBCAM_SUPPORT',
               'BARCODE_SHOW_TEXT',
               'BARCODE_GENERATION_PLUGIN',
@@ -132,9 +132,14 @@ export default function SystemSettings() {
         icon: <IconDeviceDesktop />,
         content: (
           <GlobalSettingList
+            onChange={() => {
+              useServerApiState.getState().fetchServerApiState(true);
+              useUserState.getState().fetchUserState();
+            }}
             keys={[
               'DISPLAY_FULL_NAMES',
               'DISPLAY_PROFILE_INFO',
+              'REGIONAL_LOCALE',
               'WEEK_STARTS_ON',
               'CALENDAR_HORIZON_MONTHS'
             ]}
@@ -229,7 +234,6 @@ export default function SystemSettings() {
                 'PART_ENABLE_LOCKING',
                 'PART_ENABLE_REVISION',
                 'PART_REVISION_ASSEMBLY_ONLY',
-                'PART_SHOW_RELATED',
                 'PART_BOM_ALLOW_ZERO_QUANTITY',
                 'PART_CATEGORY_DEFAULT_ICON'
               ]}
@@ -268,9 +272,7 @@ export default function SystemSettings() {
                 'STOCK_ALLOW_DELETE_SERIALIZED',
                 'STOCK_DELETE_DEPLETED_DEFAULT',
                 'STOCK_BATCH_CODE_TEMPLATE',
-                'STOCK_OWNERSHIP_CONTROL',
                 'STOCK_LOCATION_DEFAULT_ICON',
-                'STOCK_SHOW_INSTALLED_ITEMS',
                 'STOCK_ENFORCE_BOM_INSTALLATION',
                 'STOCK_ALLOW_OUT_OF_STOCK_TRANSFER',
                 'STOCK_MERGE_ON_TRANSFER',
@@ -297,10 +299,12 @@ export default function SystemSettings() {
               ]}
             />
             <GlobalSettingList
-              heading={t`Stock Tracking`}
+              heading={t`Transfer Orders`}
               keys={[
-                'STOCK_TRACKING_DELETE_OLD_ENTRIES',
-                'STOCK_TRACKING_DELETE_DAYS'
+                'TRANSFERORDER_ENABLED',
+                'TRANSFERORDER_REFERENCE_PATTERN',
+                'TRANSFERORDER_REQUIRE_RESPONSIBLE',
+                'TRANSFERORDER_EDIT_COMPLETED_ORDERS'
               ]}
             />
           </Stack>
@@ -315,6 +319,7 @@ export default function SystemSettings() {
             <GlobalSettingList
               heading={t`Build Orders`}
               keys={[
+                'BUILDORDER_ENABLED',
                 'BUILDORDER_REFERENCE_PATTERN',
                 'BUILDORDER_REQUIRE_RESPONSIBLE',
                 'BUILDORDER_REQUIRE_ACTIVE_PART',
@@ -342,11 +347,14 @@ export default function SystemSettings() {
           <GlobalSettingList
             heading={t`Purchase Orders`}
             keys={[
+              'PURCHASEORDER_ENABLED',
               'PURCHASEORDER_REFERENCE_PATTERN',
               'PURCHASEORDER_REQUIRE_RESPONSIBLE',
               'PURCHASEORDER_CONVERT_CURRENCY',
               'PURCHASEORDER_EDIT_COMPLETED_ORDERS',
-              'PURCHASEORDER_AUTO_COMPLETE'
+              'PURCHASEORDER_AUTO_COMPLETE',
+              'PURCHASEORDER_MERGE_LINE_ITEMS',
+              'PURCHASEORDER_DEFAULT_RECEIVE_LOCATION'
             ]}
           />
         )
@@ -360,6 +368,7 @@ export default function SystemSettings() {
             <GlobalSettingList
               heading={t`Sales Orders`}
               keys={[
+                'SALESORDER_ENABLED',
                 'SALESORDER_REFERENCE_PATTERN',
                 'SALESORDER_REQUIRE_RESPONSIBLE',
                 'SALESORDER_DEFAULT_SHIPMENT',
@@ -379,21 +388,6 @@ export default function SystemSettings() {
               ]}
             />
           </Stack>
-        )
-      },
-      {
-        name: 'transferorders',
-        label: t`Transfer Orders`,
-        icon: <IconTransfer />,
-        content: (
-          <GlobalSettingList
-            keys={[
-              'TRANSFERORDER_ENABLED',
-              'TRANSFERORDER_REFERENCE_PATTERN',
-              'TRANSFERORDER_REQUIRE_RESPONSIBLE',
-              'TRANSFERORDER_EDIT_COMPLETED_ORDERS'
-            ]}
-          />
         )
       },
       {

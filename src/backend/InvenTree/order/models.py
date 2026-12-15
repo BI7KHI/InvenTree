@@ -1,6 +1,7 @@
 """Order model definitions."""
 
 import copy
+from contextlib import ExitStack
 from decimal import Decimal
 from typing import Any, Optional, TypedDict
 
@@ -24,7 +25,6 @@ from mptt.models import TreeForeignKey
 
 import common.models as common_models
 import InvenTree.helpers
-import InvenTree.models
 import InvenTree.ready
 import InvenTree.tasks
 import InvenTree.validators
@@ -32,11 +32,36 @@ import order.validators
 import report.mixins
 import stock.models
 import users.models as UserModels
+from audit.helpers import (
+    audit_event,
+    audited_bulk_update,
+    copy_related_cache,
+    record_created,
+    write_batched,
+)
 from build.status_codes import BuildStatus
 from common.currency import currency_code_default
 from common.notifications import InvenTreeNotificationBodies
 from common.settings import get_global_setting
-from company.models import Address, Company, Contact, SupplierPart
+from company.models import (
+    Address,
+    Company,
+    Contact,
+    SupplierPart,
+    default_internal_company,
+)
+from generic.modelfeatures import ModelFeatureToggleMixin
+from generic.models.base import InvenTreeMetadataModel
+from generic.models.modelmixins import (
+    InvenTreeAttachmentMixin,
+    InvenTreeAuditMixin,
+    InvenTreeBarcodeMixin,
+    InvenTreeLockableMixin,
+    InvenTreeNoteMixin,
+    InvenTreeParameterMixin,
+    InvenTreeReferenceIndexingMixin,
+    InvenTreeTagsMixin,
+)
 from generic.states import (
     RETURN_VALUE,
     Deprecations,
@@ -74,11 +99,67 @@ from order.status_codes import (
     TransferOrderStatusGroups,
 )
 from part import models as PartModels
+from plugin.base.integration.AllocateMixin import apply_allocate_mixin
 from plugin.events import bulk_trigger_event, trigger_event
 from stock.events import StockEvents
 from stock.status_codes import StockHistoryCode, StockStatus
+from users.ruleset import RuleSetEnum
 
 logger = structlog.get_logger('inventree')
+
+
+class PurchaseOrderFeatureMixin(ModelFeatureToggleMixin):
+    """Feature toggle for PurchaseOrder models."""
+
+    FEATURE_ROLE = RuleSetEnum.PURCHASE_ORDER
+    FEATURE_SETTING = 'PURCHASEORDER_ENABLED'
+
+
+class SalesOrderFeatureMixin(ModelFeatureToggleMixin):
+    """Feature toggle for SalesOrder models."""
+
+    FEATURE_ROLE = RuleSetEnum.SALES_ORDER
+    FEATURE_SETTING = 'SALESORDER_ENABLED'
+
+
+class ReturnOrderFeatureMixin(ModelFeatureToggleMixin):
+    """Feature toggle for ReturnOrder models."""
+
+    FEATURE_ROLE = RuleSetEnum.RETURN_ORDER
+    FEATURE_SETTING = 'RETURNORDER_ENABLED'
+
+
+class TransferOrderFeatureMixin(ModelFeatureToggleMixin):
+    """Feature toggle for TransferOrder models."""
+
+    FEATURE_ROLE = RuleSetEnum.TRANSFER_ORDER
+    FEATURE_SETTING = 'TRANSFERORDER_ENABLED'
+
+
+class AuditedOrderMixin(InvenTreeAuditMixin):
+    """Audit log configuration for order models."""
+
+    AUDIT_EXCLUDE_FIELDS = (
+        # Recalculated automatically on every save
+        'total_price',
+        'total_price_currency',
+        # Derived from 'barcode_data'
+        'barcode_hash',
+    )
+
+
+class AuditedLineItemMixin(InvenTreeAuditMixin):
+    """Audit log configuration for order line item models.
+
+    Changes to line items are included in the history of the order.
+    """
+
+    AUDIT_PARENT_FIELD = 'order'
+
+    AUDIT_EXCLUDE_FIELDS = (
+        # Additional (plugin) context data for extra lines
+        'context',
+    )
 
 
 class TotalPriceMixin(models.Model):
@@ -314,17 +395,17 @@ class TransferOrderReportContext(BaseOrderReportContext, TypedDict):
 
 
 class Order(
+    InvenTreeLockableMixin,
     StatusCodeMixin,
     StateTransitionMixin,
-    InvenTree.models.InvenTreeParameterMixin,
-    InvenTree.models.InvenTreeAttachmentMixin,
-    InvenTree.models.InvenTreeBarcodeMixin,
-    InvenTree.models.InvenTreeNoteMixin,
-    InvenTree.models.InvenTreeTagsMixin,
+    InvenTreeParameterMixin,
+    InvenTreeAttachmentMixin,
+    InvenTreeBarcodeMixin,
+    InvenTreeNoteMixin,
+    InvenTreeTagsMixin,
     report.mixins.InvenTreeReportMixin,
-    InvenTree.models.MetadataMixin,
-    InvenTree.models.ReferenceIndexingMixin,
-    InvenTree.models.InvenTreeModel,
+    InvenTreeReferenceIndexingMixin,
+    InvenTreeMetadataModel,
 ):
     """Abstract model for an order.
 
@@ -362,18 +443,8 @@ class Order(
         - Ensures the object is not locked
         - Ensures that the reference field is rebuilt whenever the instance is saved.
         """
-        # check if we are updating the model, not adding it
-        update = self.pk is not None
-
         # Locking
-        if update and self.check_locked(True):
-            # Ensure that order status can be changed still
-            if self.get_db_instance().status != self.status:
-                pass
-            else:
-                raise ValidationError({
-                    'reference': _('This order is locked and cannot be modified')
-                })
+        self.validate_not_locked()
 
         # Reference calculations
         self.reference_int = self.rebuild_reference_field(self.reference)
@@ -383,6 +454,20 @@ class Order(
         self.updated_at = InvenTree.helpers.current_time()
 
         super().save(*args, **kwargs)
+
+    def validate_not_locked(self):
+        """Raise a ValidationError if this order is locked.
+
+        Only applies when updating an existing order.
+        Changing the status of a locked order is still allowed.
+        """
+        if self.pk is None or not self.check_locked(True):
+            return
+
+        if self.get_db_instance().status == self.status:
+            raise ValidationError({
+                'reference': _('This order is locked and cannot be modified')
+            })
 
     def check_locked(self, db: bool = False) -> bool:
         """Check if this order is 'locked'.
@@ -413,6 +498,9 @@ class Order(
     def clean(self):
         """Custom clean method for the generic order class."""
         super().clean()
+
+        # Report a locked order as a validation error (e.g. in the admin interface)
+        self.validate_not_locked()
 
         # Check if a responsible owner is required for this order type
         if self.REQUIRE_RESPONSIBLE_SETTING:
@@ -635,7 +723,9 @@ class Order(
         raise NotImplementedError(f'get_status_class() not implemented for {__class__}')
 
 
-class PurchaseOrder(TotalPriceMixin, Order):
+class PurchaseOrder(
+    PurchaseOrderFeatureMixin, AuditedOrderMixin, TotalPriceMixin, Order
+):
     """A PurchaseOrder represents goods shipped inwards from an external supplier.
 
     Attributes:
@@ -643,6 +733,8 @@ class PurchaseOrder(TotalPriceMixin, Order):
         supplier_reference: Optional field for supplier order reference code
         received_by: User that received the goods
         target_date: Expected delivery target date for PurchaseOrder completion (optional)
+        receiving_company: Internal company which is receiving the goods
+        delivery_address: Address (of the receiving company) to which the goods are delivered
     """
 
     REFERENCE_PATTERN_SETTING = 'PURCHASEORDER_REFERENCE_PATTERN'
@@ -655,6 +747,30 @@ class PurchaseOrder(TotalPriceMixin, Order):
 
         verbose_name = _('Purchase Order')
 
+    def clean(self):
+        """Custom clean method for the PurchaseOrder model."""
+        super().clean()
+
+        if self.receiving_company and not self.receiving_company.is_internal:
+            raise ValidationError({
+                'receiving_company': _('Receiving company must be an internal company')
+            })
+
+        if self.delivery_address:
+            if not self.receiving_company:
+                raise ValidationError({
+                    'receiving_company': _(
+                        'Receiving company must be specified when a delivery address is provided'
+                    )
+                })
+
+            if self.delivery_address.company != self.receiving_company:
+                raise ValidationError({
+                    'delivery_address': _(
+                        'Delivery address does not match selected receiving company'
+                    )
+                })
+
     def clean_line_item(self, line):
         """Clean a line item for this PurchaseOrder."""
         super().clean_line_item(line)
@@ -662,9 +778,9 @@ class PurchaseOrder(TotalPriceMixin, Order):
 
     def report_context(self) -> PurchaseOrderReportContext:
         """Return report context data for this PurchaseOrder."""
-        return_ctx = super().report_context()
+        return_ctx: PurchaseOrderReportContext = super().report_context()
 
-        return_ctx.update({'supplier': self.supplier})  # ty:ignore[invalid-key]
+        return_ctx.update({'supplier': self.supplier})
         return return_ctx
 
     def get_absolute_url(self) -> str:
@@ -687,6 +803,9 @@ class PurchaseOrder(TotalPriceMixin, Order):
         defaults = {
             'reference': order.validators.generate_next_purchase_order_reference()
         }
+
+        if company_pk := default_internal_company():
+            defaults['receiving_company'] = company_pk
 
         return defaults
 
@@ -747,6 +866,16 @@ class PurchaseOrder(TotalPriceMixin, Order):
         """Accessor helper for Order base class."""
         return self.supplier
 
+    address = models.ForeignKey(
+        Address,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        verbose_name=_('Supplier Address'),
+        help_text=_('Supplier address for this order'),
+        related_name='+',
+    )
+
     supplier_reference = models.CharField(
         max_length=64,
         blank=True,
@@ -778,6 +907,28 @@ class PurchaseOrder(TotalPriceMixin, Order):
         null=True,
         verbose_name=_('Destination'),
         help_text=_('Destination for received items'),
+    )
+
+    receiving_company = models.ForeignKey(
+        Company,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        default=default_internal_company,
+        limit_choices_to={'is_internal': True},
+        related_name='receiving_purchase_orders',
+        verbose_name=_('Receiving Company'),
+        help_text=_('Internal company which is receiving the items'),
+    )
+
+    delivery_address = models.ForeignKey(
+        Address,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        related_name='delivery_purchase_orders',
+        verbose_name=_('Delivery Address'),
+        help_text=_('Delivery address for this order'),
     )
 
     @transaction.atomic
@@ -899,7 +1050,7 @@ class PurchaseOrder(TotalPriceMixin, Order):
         target=PurchaseOrderStatus.COMPLETE,
         event=PurchaseOrderEvents.COMPLETED,
     )
-    def complete_order(self):
+    def complete_order(self, **kwargs):
         """Transition this PurchaseOrder to COMPLETE status.
 
         The order must currently be PLACED.
@@ -1044,21 +1195,15 @@ class PurchaseOrder(TotalPriceMixin, Order):
         # List of stock items which have been created
         stock_items: list[stock.models.StockItem] = []
 
-        # Per-item 'note' text, index-aligned with stock_items - StockItem no longer
-        # has its own 'notes' field, so this is threaded through to each item's
-        # RECEIVED_AGAINST_PURCHASE_ORDER tracking entry instead (see below)
-        stock_item_notes: list[str] = []
-
         # List of stock items to bulk create
         bulk_create_items: list[stock.models.StockItem] = []
 
         # Notes for bulk_create_items, appended in lockstep - bulk_create_and_fetch()
         # re-fetches fresh instances from the database, so any note has to be tracked
-        # positionally here rather than stashed on the (discarded) unsaved instance
+        # positionally here rather than stashed on the (discarded) unsaved instance.
+        # StockItem has no 'notes' field, so the note is recorded against each item's
+        # RECEIVED_AGAINST_PURCHASE_ORDER tracking event instead
         bulk_create_notes: list[str] = []
-
-        # List of tracking entries to create
-        tracking_entries: list[stock.models.StockItemTracking] = []
 
         # List of line items to update
         line_items_to_update: list[PurchaseOrderLineItem] = []
@@ -1084,7 +1229,9 @@ class PurchaseOrder(TotalPriceMixin, Order):
             PurchaseOrderLineItem.objects
             .select_for_update()
             .filter(pk__in=line_items_ids)
-            .prefetch_related('part', 'part__part', 'order')
+            .prefetch_related(
+                'part', 'part__part', 'order', 'project_code', 'order__project_code'
+            )
         )
 
         # Map order line items to their corresponding stock items
@@ -1173,6 +1320,11 @@ class PurchaseOrder(TotalPriceMixin, Order):
             else:
                 purchase_price = None
 
+            # Resolve project code: explicit item value -> line item -> purchase order
+            project_code = item.get(
+                'project_code', line.project_code or self.project_code
+            )
+
             # Construct dataset for creating a new StockItem instances
             stock_data = {
                 'part': supplier_part.part,
@@ -1184,6 +1336,7 @@ class PurchaseOrder(TotalPriceMixin, Order):
                 'batch': item.get('batch_code', ''),
                 'expiry_date': item.get('expiry_date', None),
                 'packaging': item.get('packaging') or supplier_part.packaging,
+                'project_code': project_code,
             }
 
             # Extract the "status" field
@@ -1231,14 +1384,22 @@ class PurchaseOrder(TotalPriceMixin, Order):
 
             # Now, create the new stock items
             if serialize:
+                # Resolve the (possibly custom) status *before* the items are created,
+                # so that each new item is created (and recorded) with the selected status
+                status_item = stock.models.StockItem()
+                status_item.set_status(status, custom_values=custom_stock_status_values)
+
                 new_items = stock.models.StockItem._create_serial_numbers(
-                    serials=serials, **stock_data
+                    serials=serials,
+                    tracking=lambda item, note=note: self._receive_tracking_event(
+                        item, user, note
+                    ),
+                    status=status_item.status,
+                    status_custom_key=status_item.status_custom_key,
+                    **stock_data,
                 )
 
                 for new_item in new_items:
-                    new_item.set_status(
-                        status, custom_values=custom_stock_status_values
-                    )
                     # run validation for serialized items plugin.validate_batch_code
                     new_item.validate_batch_code()
 
@@ -1246,7 +1407,6 @@ class PurchaseOrder(TotalPriceMixin, Order):
                     new_item.run_plugin_validation()
 
                     stock_items.append(new_item)
-                    stock_item_notes.append(note)
 
             else:
                 new_item = stock.models.StockItem(**stock_data, serial='', parent=None)
@@ -1273,38 +1433,33 @@ class PurchaseOrder(TotalPriceMixin, Order):
                 bulk_create_and_fetch(stock.models.StockItem, bulk_create_items)
             )
 
-            stock_items.extend(new_items)
-            stock_item_notes.extend(bulk_create_notes)
+            # Retain the cached related objects (avoid per-item lookups)
+            for original, new_item in zip(bulk_create_items, new_items, strict=True):
+                copy_related_cache(original, new_item)
 
-        # Generate a new tracking entry for each stock item
-        for item, item_note in zip(stock_items, stock_item_notes, strict=True):
-            tracking_entries.append(
-                item.add_tracking_entry(
-                    StockHistoryCode.RECEIVED_AGAINST_PURCHASE_ORDER,
-                    user,
-                    deltas={
-                        'location': item.location.pk if item.location else None,
-                        'purchaseorder': self.pk,
-                        'quantity': float(item.quantity),
-                    },
-                    notes=item_note,
-                    commit=False,
-                )
+            # Record a tracking event for each new item
+            item_notes = dict(
+                zip([item.pk for item in new_items], bulk_create_notes, strict=True)
             )
 
-        # Bulk create new tracking entries for each item
-        stock.models.StockItemTracking.objects.bulk_create(
-            tracking_entries, batch_size=250
-        )
+            stock.models.StockItem._record_created_items(
+                new_items,
+                tracking=lambda item: self._receive_tracking_event(
+                    item, user, item_notes[item.pk]
+                ),
+            )
+
+            stock_items.extend(new_items)
 
         # Update received quantity for each line item
-        PurchaseOrderLineItem.objects.bulk_update(line_items_to_update, ['received'])
+        audited_bulk_update(PurchaseOrderLineItem, line_items_to_update, ['received'])
 
         # Trigger an event for any interested plugins
         trigger_event(
             PurchaseOrderEvents.ITEM_RECEIVED,
             order_id=self.pk,
             item_ids=[item.pk for item in stock_items],
+            user_id=user.pk if user else None,
         )
 
         # Check to auto-complete the PurchaseOrder
@@ -1321,6 +1476,7 @@ class PurchaseOrder(TotalPriceMixin, Order):
             PurchaseOrder,
             exclude=user,
             content=InvenTreeNotificationBodies.ItemsReceived,
+            html_context={'order': self, 'stock_items': stock_items},
             extra_users=notify_users,
         )
 
@@ -1328,6 +1484,19 @@ class PurchaseOrder(TotalPriceMixin, Order):
         return stock.models.StockItem.objects.filter(
             pk__in=[item.pk for item in stock_items]
         )
+
+    def _receive_tracking_event(self, item, user, notes: str) -> dict:
+        """Return the tracking event for a stock item received against this order."""
+        return {
+            'entry_type': StockHistoryCode.RECEIVED_AGAINST_PURCHASE_ORDER,
+            'user': user,
+            'notes': notes,
+            'deltas': {
+                'location': item.location,
+                'purchaseorder': self,
+                'quantity': float(item.quantity),
+            },
+        }
 
     @transaction.atomic
     def receive_line_item(
@@ -1382,7 +1551,7 @@ SERIALIZED_STOCK_CHOICES = [
 SERIALIZED_STOCK_DEFAULT = 'any'
 
 
-class SalesOrder(TotalPriceMixin, Order):
+class SalesOrder(SalesOrderFeatureMixin, AuditedOrderMixin, TotalPriceMixin, Order):
     """A SalesOrder represents a list of goods shipped outwards to a customer."""
 
     REFERENCE_PATTERN_SETTING = 'SALESORDER_REFERENCE_PATTERN'
@@ -1402,9 +1571,9 @@ class SalesOrder(TotalPriceMixin, Order):
 
     def report_context(self) -> SalesOrderReportContext:
         """Generate report context data for this SalesOrder."""
-        return_ctx = super().report_context()
+        return_ctx: SalesOrderReportContext = super().report_context()
 
-        return_ctx.update({'customer': self.customer})  # ty:ignore[invalid-key]
+        return_ctx.update({'customer': self.customer})
         return return_ctx
 
     def get_absolute_url(self) -> str:
@@ -1579,7 +1748,11 @@ class SalesOrder(TotalPriceMixin, Order):
                 continue
 
             available_stock = stock.models.StockItem.objects.filter(
-                stock.models.StockItem.IN_STOCK_FILTER, part=line_item.part
+                stock.models.StockItem.IN_STOCK_FILTER,
+                stock.models.StockItem.allowed_expiry_filter(
+                    'STOCK_ALLOW_EXPIRED_SALE'
+                ),
+                part=line_item.part,
             )
 
             if location:
@@ -1611,7 +1784,12 @@ class SalesOrder(TotalPriceMixin, Order):
             else:
                 available_stock = available_stock.order_by(stock_sort_by)
 
-            stock_count = available_stock.count()
+            # Allow plugins to filter / reorder the candidate stock items
+            available_stock = apply_allocate_mixin(
+                'filter_sales_order_allocation', line_item, available_stock, **kwargs
+            )
+
+            stock_count = len(available_stock)
 
             if stock_count == 0:
                 continue
@@ -1706,15 +1884,21 @@ class SalesOrder(TotalPriceMixin, Order):
                 serials_not_exist.add(serial)
                 continue
 
-            if get_global_setting('SALESORDER_BLOCK_INCOMPLETE_ITEM_TESTS'):
-                if (
-                    stock_item.hasRequiredTests()
-                    and not stock_item.passedAllRequiredTests()
-                ):
-                    serials_unavailable.add(serial)
-                    continue
+            if get_global_setting('SALESORDER_BLOCK_INCOMPLETE_ITEM_TESTS') and (
+                stock_item.hasRequiredTests()
+                and not stock_item.passedAllRequiredTests()
+            ):
+                serials_unavailable.add(serial)
+                continue
 
             if not stock_item.in_stock:
+                serials_unavailable.add(serial)
+                continue
+
+            # Expired stock may only be allocated if permitted
+            try:
+                stock_item.check_expired_allowed('STOCK_ALLOW_EXPIRED_SALE')
+            except ValidationError:
                 serials_unavailable.add(serial)
                 continue
 
@@ -1786,7 +1970,7 @@ class SalesOrder(TotalPriceMixin, Order):
                 raise ValidationError(_('Order is already cancelled'))
 
             # Only an open order can be marked as shipped
-            if self.is_open and not self.is_completed:
+            if self.is_open and not self.is_completed():
                 raise ValidationError(_('Only an open order can be marked as complete'))
 
             if self.pending_shipment_count > 0:
@@ -1896,7 +2080,9 @@ class SalesOrder(TotalPriceMixin, Order):
             self.shipped_by = user
             self.shipment_date = InvenTree.helpers.current_date()
 
-        trigger_event(SalesOrderEvents.COMPLETED, id=self.pk)
+        trigger_event(
+            SalesOrderEvents.COMPLETED, id=self.pk, user_id=user.pk if user else None
+        )
 
         if bypass_shipped or self.status == SalesOrderStatus.SHIPPED:
             return SalesOrderStatus.COMPLETE
@@ -2069,7 +2255,7 @@ def after_save_sales_order(sender, instance: SalesOrder, created: bool, **kwargs
             SalesOrderShipment.objects.create(order=instance, reference='1')
 
 
-class OrderLineItem(InvenTree.models.InvenTreeMetadataModel):
+class OrderLineItem(InvenTreeMetadataModel):
     """Abstract model for an order line item.
 
     Attributes:
@@ -2212,6 +2398,14 @@ class OrderExtraLine(OrderLineItem):
 
         abstract = True
 
+    def __str__(self):
+        """Render a string representation of an extra line item."""
+        return '{n} x {description} - {order}'.format(
+            n=decimal2string(self.quantity),
+            description=self.description or self.reference or _('Extra line'),
+            order=self.order,
+        )
+
     description = models.CharField(
         max_length=250,
         blank=True,
@@ -2237,7 +2431,9 @@ class OrderExtraLine(OrderLineItem):
     )
 
 
-class PurchaseOrderLineItem(OrderLineItem):
+class PurchaseOrderLineItem(
+    PurchaseOrderFeatureMixin, AuditedLineItemMixin, OrderLineItem
+):
     """Model for a purchase order line item.
 
     Attributes:
@@ -2433,7 +2629,9 @@ class PurchaseOrderLineItem(OrderLineItem):
             self.save()
 
 
-class PurchaseOrderExtraLine(OrderExtraLine):
+class PurchaseOrderExtraLine(
+    PurchaseOrderFeatureMixin, AuditedLineItemMixin, OrderExtraLine
+):
     """Model for a single ExtraLine in a PurchaseOrder.
 
     Attributes:
@@ -2459,7 +2657,7 @@ class PurchaseOrderExtraLine(OrderExtraLine):
     )
 
 
-class SalesOrderLineItem(OrderLineItem):
+class SalesOrderLineItem(SalesOrderFeatureMixin, AuditedLineItemMixin, OrderLineItem):
     """Model for a single LineItem in a SalesOrder.
 
     Attributes:
@@ -2496,11 +2694,18 @@ class SalesOrderLineItem(OrderLineItem):
         """
         super().clean()
 
-        if self.part:
-            if not self.part.salable:
-                raise ValidationError({
-                    'part': _('Only salable parts can be assigned to a sales order')
-                })
+        if self.part and not self.part.salable:
+            raise ValidationError({
+                'part': _('Only salable parts can be assigned to a sales order')
+            })
+
+    def __str__(self):
+        """Render a string representation of a SalesOrderLineItem instance."""
+        return '{n} x {part} - {order}'.format(
+            n=decimal2string(self.quantity),
+            part=self.part.full_name if self.part else _('Unknown part'),
+            order=self.order,
+        )
 
     order = models.ForeignKey(
         SalesOrder,
@@ -2615,14 +2820,15 @@ class SalesOrderShipmentReportContext(report.mixins.BaseReportContext, TypedDict
 
 
 class SalesOrderShipment(
-    InvenTree.models.InvenTreeParameterMixin,
-    InvenTree.models.InvenTreeAttachmentMixin,
-    InvenTree.models.InvenTreeBarcodeMixin,
-    InvenTree.models.InvenTreeNoteMixin,
-    InvenTree.models.InvenTreeTagsMixin,
+    SalesOrderFeatureMixin,
+    InvenTreeAuditMixin,
+    InvenTreeParameterMixin,
+    InvenTreeAttachmentMixin,
+    InvenTreeBarcodeMixin,
+    InvenTreeNoteMixin,
+    InvenTreeTagsMixin,
     report.mixins.InvenTreeReportMixin,
-    InvenTree.models.MetadataMixin,
-    InvenTree.models.InvenTreeModel,
+    InvenTreeMetadataModel,
 ):
     """The SalesOrderShipment model represents a physical shipment made against a SalesOrder.
 
@@ -2633,10 +2839,19 @@ class SalesOrderShipment(
     Attributes:
         order: SalesOrder reference
         shipment_address: Shipping address for this shipment (optional)
+        contact: Point of contact for this shipment (optional)
         shipment_date: Date this shipment was "shipped" (or null)
         checked_by: User reference field indicating who checked this order
         reference: Custom reference text for this shipment (e.g. consignment number?)
     """
+
+    # Changes to a shipment are included in the history of the sales order
+    AUDIT_PARENT_FIELD = 'order'
+
+    AUDIT_EXCLUDE_FIELDS = (
+        # Derived from 'barcode_data'
+        'barcode_hash',
+    )
 
     @classmethod
     def barcode_model_type_code(cls):
@@ -2654,7 +2869,7 @@ class SalesOrderShipment(
         """Custom clean method for the SalesOrderShipment class.
 
         Raises:
-            ValidationError: If the shipment address does not match the customer
+            ValidationError: If the shipment address or contact does not match the customer
         """
         super().clean()
 
@@ -2662,6 +2877,12 @@ class SalesOrderShipment(
             if self.shipment_address.company != self.order.customer:
                 raise ValidationError({
                     'shipment_address': _('Shipment address must match the customer')
+                })
+
+        if self.order and self.contact:
+            if self.contact.company != self.order.customer:
+                raise ValidationError({
+                    'contact': _('Contact does not match the customer')
                 })
 
     @staticmethod
@@ -2681,6 +2902,12 @@ class SalesOrderShipment(
             'title': str(self),
         }
 
+    def __str__(self):
+        """Render a string representation of a SalesOrderShipment instance."""
+        return '{order} - {label} {reference}'.format(
+            order=self.order, label=_('Shipment'), reference=self.reference
+        )
+
     order = models.ForeignKey(
         SalesOrder,
         on_delete=models.CASCADE,
@@ -2698,6 +2925,16 @@ class SalesOrderShipment(
         null=True,
         verbose_name=_('Address'),
         help_text=_('Shipping address for this shipment'),
+        related_name='+',
+    )
+
+    contact = models.ForeignKey(
+        Contact,
+        on_delete=models.SET_NULL,
+        blank=True,
+        null=True,
+        verbose_name=_('Contact'),
+        help_text=_('Point of contact for this shipment'),
         related_name='+',
     )
 
@@ -2825,7 +3062,7 @@ class SalesOrderShipment(
 
         Notes:
             This unrolls what would otherwise be a per-allocation call, so that the underlying
-            StockItem, StockItemTracking, SalesOrderLineItem and SalesOrderAllocation writes can
+            StockItem, audit log, SalesOrderLineItem and SalesOrderAllocation writes can
             be batched into a handful of bulk queries instead of several per allocation.
         """
         import part.tasks
@@ -2834,7 +3071,30 @@ class SalesOrderShipment(
         customer = order.customer
 
         # Preselect related fields to avoid per-row database queries below
-        allocations = allocations.select_related('line', 'item', 'item__part')
+        allocations = list(allocations.select_related('line', 'item', 'item__part'))
+
+        # Lock the distinct StockItem rows (in pk order, to avoid deadlocks) and
+        # re-read their quantities, so the arithmetic below operates on the
+        # current committed values. Stock adjustments elsewhere lock these
+        # same rows, so concurrent adjustments cannot be silently overwritten.
+        locked_quantities = dict(
+            stock.models.StockItem.objects
+            .select_for_update()
+            .filter(pk__in={allocation.item_id for allocation in allocations})
+            .order_by('pk')
+            .values_list('pk', 'quantity')
+        )
+
+        # Likewise, lock the distinct SalesOrderLineItem rows and re-read their
+        # 'shipped' quantities: another shipment against the same line may be
+        # completed concurrently, and each must add to the latest value
+        locked_shipped = dict(
+            SalesOrderLineItem.objects
+            .select_for_update()
+            .filter(pk__in={allocation.line_id for allocation in allocations})
+            .order_by('pk')
+            .values_list('pk', 'shipped')
+        )
 
         split_items = []  # (source_item, new_item, quantity) - stock to split off
         shipped_items = []  # (target_item, quantity) - stock to mark as shipped
@@ -2851,9 +3111,19 @@ class SalesOrderShipment(
 
         for allocation in allocations:
             stock_item = seen_stock_items.get(allocation.item_id) or allocation.item
-            quantity = allocation.quantity
+
+            if (locked_qty := locked_quantities.pop(stock_item.pk, None)) is not None:
+                # First encounter: refresh the quantity from the locked database row
+                stock_item.quantity = locked_qty
+            elif stock_item.pk not in seen_stock_items:
+                # The stock item no longer exists in the database - skip
+                continue
 
             seen_stock_items[stock_item.pk] = stock_item
+            quantity = min(allocation.quantity, stock_item.quantity)
+
+            if quantity <= 0:
+                continue
 
             if quantity < stock_item.quantity:
                 # Split off exactly the shipped quantity into a new StockItem,
@@ -2882,7 +3152,13 @@ class SalesOrderShipment(
             shipped_items.append((target_item, quantity))
 
             # Increase the "shipped" quantity for the associated line
-            line = seen_lines.get(allocation.line_id) or allocation.line
+            line = seen_lines.get(allocation.line_id)
+
+            if line is None:
+                # First encounter: refresh the quantity from the locked database row
+                line = allocation.line
+                line.shipped = locked_shipped.get(line.pk, line.shipped)
+
             line.shipped += quantity
             seen_lines[line.pk] = line
 
@@ -2908,6 +3184,10 @@ class SalesOrderShipment(
 
         for i, (source, placeholder, quantity) in enumerate(split_items):
             persisted = new_stock_items[i]
+
+            # Retain the cached related objects (avoid per-item lookups)
+            copy_related_cache(source, persisted)
+
             split_item_map[id(placeholder)] = persisted
             split_items[i] = (source, persisted, quantity)
 
@@ -2919,71 +3199,64 @@ class SalesOrderShipment(
         for allocation in allocations_to_update:
             allocation.item = split_item_map[id(allocation.item)]
 
-        tracking_entries = []
-        split_events = []
-        customer_events = []
+        user_id = user.pk if user else None
 
-        # Split stock items for "split_items"
-        for source_item, new_item, quantity in split_items:
-            tracking_entries.append(
-                stock.models.StockItemTracking(
-                    item_id=new_item.pk,
-                    part_id=new_item.part_id,
-                    tracking_type=StockHistoryCode.SPLIT_FROM_PARENT.value,
-                    user=user,
-                    deltas={'stockitem': source_item.pk, 'quantity': float(quantity)},
-                )
+        split_events = [
+            ((), {'id': new_item.pk, 'parent': source_item.pk, 'user_id': user_id})
+            for source_item, new_item, _quantity in split_items
+        ]
+
+        customer_events = [
+            (
+                (),
+                {
+                    'id': target_item.pk,
+                    'customer': customer.pk if customer else None,
+                    'user_id': user_id,
+                },
             )
-            tracking_entries.append(
-                stock.models.StockItemTracking(
-                    item_id=source_item.pk,
-                    part_id=source_item.part_id,
-                    tracking_type=StockHistoryCode.SPLIT_CHILD_ITEM.value,
-                    user=user,
-                    deltas={
-                        'removed': float(quantity),
-                        'quantity': float(source_item.quantity),
+            for target_item, _quantity in shipped_items
+        ]
+
+        # Record the operation in the audit log - a single entry for each stock item
+        with write_batched(), ExitStack() as events:
+
+            def audit(item, code, deltas):
+                """Record a named event against the provided stock item."""
+                events.enter_context(audit_event(item, code, deltas=deltas, actor=user))
+
+            for source_item, new_item, quantity in split_items:
+                audit(
+                    source_item,
+                    StockHistoryCode.SPLIT_CHILD_ITEM,
+                    {
+                        'stockitem': new_item,
+                        'removed': quantity,
+                        'quantity': source_item.quantity,
                     },
                 )
-            )
 
-            split_events.append(((), {'id': new_item.pk, 'parent': source_item.pk}))
-
-        # Ship stock items for "shipped_items"
-        for target_item, quantity in shipped_items:
-            deltas = {'quantity': float(quantity), 'salesorder': order.pk}
-
-            if customer is not None:
-                deltas['customer'] = customer.pk
-                deltas['customer_name'] = customer.name
-
-            tracking_entries.append(
-                stock.models.StockItemTracking(
-                    item_id=target_item.pk,
-                    part_id=target_item.part_id,
-                    tracking_type=StockHistoryCode.SHIPPED_AGAINST_SALES_ORDER.value,
-                    user=user,
-                    deltas=deltas,
+            for target_item, quantity in shipped_items:
+                audit(
+                    target_item,
+                    StockHistoryCode.SHIPPED_AGAINST_SALES_ORDER,
+                    {'quantity': quantity, 'salesorder': order, 'customer': customer},
                 )
+
+            # Newly split items are recorded as created (with the shipment event)
+            record_created(stock.models.StockItem, new_stock_items)
+
+            # Flush all StockItem field changes (quantity reductions, and shipment details)
+            # Note: Newly split items were created with their final state (no update required),
+            # and any other shipped item is one of the (existing) items drawn from
+            audited_bulk_update(
+                stock.models.StockItem,
+                list(seen_stock_items.values()),
+                ['quantity', 'sales_order', 'customer', 'location'],
             )
-
-            customer_events.append((
-                (),
-                {'id': target_item.pk, 'customer': customer.pk if customer else None},
-            ))
-
-        # Flush all StockItem field changes (quantity reductions, and shipment details)
-        stock.models.StockItem.objects.bulk_update(
-            seen_stock_items.values(), ['quantity']
-        )
-        stock.models.StockItem.objects.bulk_update(
-            [item for item, _ in shipped_items], ['sales_order', 'customer', 'location']
-        )
-
-        stock.models.StockItemTracking.objects.bulk_create(tracking_entries)
 
         # Update sales order lines for "seen_lines"
-        SalesOrderLineItem.objects.bulk_update(seen_lines.values(), ['shipped'])
+        audited_bulk_update(SalesOrderLineItem, list(seen_lines.values()), ['shipped'])
 
         # Repoint allocations onto their (possibly newly split) StockItem
         if allocations_to_update:
@@ -3055,7 +3328,7 @@ class SalesOrderShipment(
         return task_id
 
 
-class SalesOrderExtraLine(OrderExtraLine):
+class SalesOrderExtraLine(SalesOrderFeatureMixin, AuditedLineItemMixin, OrderExtraLine):
     """Model for a single ExtraLine in a SalesOrder.
 
     Attributes:
@@ -3081,7 +3354,7 @@ class SalesOrderExtraLine(OrderExtraLine):
     )
 
 
-class SalesOrderAllocation(models.Model):
+class SalesOrderAllocation(SalesOrderFeatureMixin, models.Model):
     """This model is used to 'allocate' stock items to a SalesOrder. Items that are "allocated" to a SalesOrder are not yet "attached" to the order, but they will be once the order is fulfilled.
 
     Attributes:
@@ -3133,6 +3406,14 @@ class SalesOrderAllocation(models.Model):
 
         if self.quantity > self.item.quantity:
             errors['quantity'] = _('Allocation quantity cannot exceed stock quantity')
+
+        # Expired stock may only be newly allocated if permitted
+        # (existing allocations of since-expired stock remain editable)
+        if self._state.adding:
+            try:
+                self.item.check_expired_allowed('STOCK_ALLOW_EXPIRED_SALE')
+            except ValidationError as exc:
+                errors['item'] = exc.messages
 
         # Ensure that we do not 'over allocate' a stock item
         build_allocation_count = self.item.build_allocation_count()
@@ -3226,7 +3507,7 @@ class SalesOrderAllocation(models.Model):
         self.refresh_from_db()
 
 
-class ReturnOrder(TotalPriceMixin, Order):
+class ReturnOrder(ReturnOrderFeatureMixin, AuditedOrderMixin, TotalPriceMixin, Order):
     """A ReturnOrder represents goods returned from a customer, e.g. an RMA or warranty.
 
     Attributes:
@@ -3253,9 +3534,9 @@ class ReturnOrder(TotalPriceMixin, Order):
 
     def report_context(self) -> ReturnOrderReportContext:
         """Generate report context data for this ReturnOrder."""
-        return_ctx = super().report_context()
+        return_ctx: ReturnOrderReportContext = super().report_context()
 
-        return_ctx.update({'customer': self.customer})  # ty:ignore[invalid-key]
+        return_ctx.update({'customer': self.customer})
         return return_ctx
 
     def get_absolute_url(self):
@@ -3492,6 +3773,12 @@ class ReturnOrder(TotalPriceMixin, Order):
             logger.warning('receive_line_item called with item already returned')
             return
 
+        if line.order_id != self.pk:
+            raise ValidationError(_('Line item does not match return order'))
+
+        # The stock item may have been reassigned since the line was added
+        line.validate_item_customer()
+
         stock_item = line.item
 
         if not stock_item.serialized and line.quantity < stock_item.quantity:
@@ -3509,37 +3796,40 @@ class ReturnOrder(TotalPriceMixin, Order):
 
         deltas = {
             'status': status,
-            'returnorder': self.pk,
-            'location': location.pk,
+            'returnorder': self,
+            'location': location,
             'quantity': float(line.quantity),
         }
 
         if stock_item.customer:
-            deltas['customer'] = stock_item.customer.pk
+            deltas['customer'] = stock_item.customer
 
         # Update the StockItem
         stock_item.set_status(status)
         stock_item.location = location
         stock_item.customer = None
         stock_item.sales_order = None
-        stock_item.save(add_note=False)
-        stock_item.clearAllocations()
 
-        # Add a tracking entry to the StockItem
-        stock_item.add_tracking_entry(
+        with stock_item.tracking_event(
             StockHistoryCode.RETURNED_AGAINST_RETURN_ORDER,
             user,
             notes=kwargs.get('note', ''),
             deltas=deltas,
-            location=location,
-            returnorder=self,
-        )
+        ):
+            stock_item.save(add_note=False)
+
+        stock_item.clearAllocations()
 
         # Update the LineItem
         line.received_date = InvenTree.helpers.current_date()
         line.save()
 
-        trigger_event(ReturnOrderEvents.RECEIVED, id=self.pk, line_item_id=line.pk)
+        trigger_event(
+            ReturnOrderEvents.RECEIVED,
+            id=self.pk,
+            line_item_id=line.pk,
+            user_id=user.pk if user else None,
+        )
 
         # Notify responsible users
         notify_responsible(
@@ -3551,7 +3841,9 @@ class ReturnOrder(TotalPriceMixin, Order):
         )
 
 
-class ReturnOrderLineItem(StatusCodeMixin, OrderLineItem):
+class ReturnOrderLineItem(
+    ReturnOrderFeatureMixin, AuditedLineItemMixin, StatusCodeMixin, OrderLineItem
+):
     """Model for a single LineItem in a ReturnOrder."""
 
     STATUS_CLASS = ReturnOrderLineStatus
@@ -3589,6 +3881,40 @@ class ReturnOrderLineItem(StatusCodeMixin, OrderLineItem):
             raise ValidationError({
                 'quantity': _('Invalid quantity for serialized stock item')
             })
+
+        # The stock item must belong to the customer of the return order.
+        # Only check when the line is created, or the item is changed:
+        # once received, the item's customer reference is cleared.
+        item_changed = True
+
+        if self.pk:
+            previous_item_id = (
+                ReturnOrderLineItem.objects
+                .filter(pk=self.pk)
+                .values_list('item_id', flat=True)
+                .first()
+            )
+            item_changed = previous_item_id != self.item_id
+
+        if item_changed and not self.received:
+            self.validate_item_customer()
+
+    def validate_item_customer(self):
+        """Ensure that the linked StockItem belongs to the order's customer.
+
+        Raises:
+            ValidationError: If the stock item is not assigned to the customer
+        """
+        if not self.order_id or self.item.customer_id != self.order.customer_id:
+            raise ValidationError({
+                'item': _('Stock item is not assigned to the return order customer')
+            })
+
+    def __str__(self):
+        """Render a string representation of a ReturnOrderLineItem instance."""
+        return '{item} - {order}'.format(
+            item=self.item if self.item_id else _('Unknown item'), order=self.order
+        )
 
     order = models.ForeignKey(
         ReturnOrder,
@@ -3643,7 +3969,9 @@ class ReturnOrderLineItem(StatusCodeMixin, OrderLineItem):
     )
 
 
-class ReturnOrderExtraLine(OrderExtraLine):
+class ReturnOrderExtraLine(
+    ReturnOrderFeatureMixin, AuditedLineItemMixin, OrderExtraLine
+):
     """Model for a single ExtraLine in a ReturnOrder."""
 
     class Meta:
@@ -3665,7 +3993,7 @@ class ReturnOrderExtraLine(OrderExtraLine):
     )
 
 
-class TransferOrder(Order):
+class TransferOrder(TransferOrderFeatureMixin, AuditedOrderMixin, Order):
     """A Transfer Order represents a request to transfer stock from one location to another. It provides a place to queue and review changes before execution.
 
     Attributes:
@@ -3997,7 +4325,9 @@ class TransferOrder(Order):
         return TransferOrderAllocation.objects.filter(line__order=self)
 
 
-class TransferOrderLineItem(OrderLineItem):
+class TransferOrderLineItem(
+    TransferOrderFeatureMixin, AuditedLineItemMixin, OrderLineItem
+):
     """Model for a single LineItem in a TransferOrder.
 
     Attributes:
@@ -4022,6 +4352,14 @@ class TransferOrderLineItem(OrderLineItem):
     def get_api_url():
         """Return the API URL associated with the TransferOrderLineItem model."""
         return reverse('api-transfer-order-line-list')
+
+    def __str__(self):
+        """Render a string representation of a TransferOrderLineItem instance."""
+        return '{n} x {part} - {order}'.format(
+            n=decimal2string(self.quantity),
+            part=self.part.full_name if self.part else _('Unknown part'),
+            order=self.order,
+        )
 
     order = models.ForeignKey(
         TransferOrder,
@@ -4085,7 +4423,7 @@ class TransferOrderLineItem(OrderLineItem):
         return self.transferred >= self.quantity
 
 
-class TransferOrderAllocation(models.Model):
+class TransferOrderAllocation(TransferOrderFeatureMixin, models.Model):
     """This model is used to 'allocate' stock items to a TransferOrder. Items that are "allocated" to a TransferOrder are not yet "attached" to the order, but they will be once the order is fulfilled.
 
     Attributes:

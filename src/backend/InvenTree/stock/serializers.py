@@ -1,6 +1,5 @@
 """JSON serializers for Stock app."""
 
-from datetime import timedelta
 from decimal import Decimal
 
 from django.core.exceptions import ValidationError as DjangoValidationError
@@ -28,6 +27,8 @@ import part.models as part_models
 import part.serializers as part_serializers
 import stock.filters
 import stock.status_codes
+from audit.helpers import audit_event, write_batched
+from build.serializers_brief import BuildBriefSerializer
 from common.settings import get_global_setting
 from generic.states.fields import InvenTreeCustomStatusSerializerMixin
 from importer.registry import register_importer
@@ -41,17 +42,11 @@ from InvenTree.serializers import (
     TreePathSerializer,
 )
 from InvenTree.tasks import batch_offload_tasks
+from order.status_codes import SalesOrderStatusGroups, TransferOrderStatusGroups
 from plugin.base.event.events import batch_events
 from users.serializers import UserSerializer
 
-from .models import (
-    StockItem,
-    StockItemTestResult,
-    StockItemTracking,
-    StockLocation,
-    StockLocationType,
-    batch_tracking_entries,
-)
+from .models import StockItem, StockItemTestResult, StockLocation, StockLocationType
 
 logger = structlog.get_logger('inventree')
 
@@ -195,6 +190,7 @@ class LocationBriefSerializer(InvenTree.serializers.InvenTreeModelSerializer):
 
         model = StockLocation
         fields = ['pk', 'name', 'pathstring']
+        read_only_fields = ['pathstring']
 
 
 @register_importer()
@@ -326,11 +322,12 @@ class StockItemSerializer(
     - Includes serialization for the item location
     """
 
-    export_exclude_fields = ['tags', 'tracking_items']
+    export_exclude_fields = ['tags']
 
     SKIP_CREATE_FIELDS = ['duplicate']
 
     export_child_fields = [
+        'consumed_by_detail.reference',
         'part_detail.name',
         'part_detail.description',
         'part_detail.IPN',
@@ -359,6 +356,7 @@ class StockItemSerializer(
             'belongs_to',
             'build',
             'consumed_by',
+            'consumed_by_detail',
             'customer',
             'delete_on_deplete',
             'expiry_date',
@@ -366,8 +364,10 @@ class StockItemSerializer(
             'is_building',
             'link',
             'owner',
+            'effective_owner',
             'packaging',
             'parent',
+            'project_code',
             'purchase_order',
             'purchase_order_reference',
             'sales_order',
@@ -397,15 +397,18 @@ class StockItemSerializer(
             'location_detail',
             'location_path',
             'part_detail',
+            'project_code_detail',
+            'project_code_label',
             'supplier_part_detail',
             'tags',
             'tests',
-            'tracking_items',
         ]
         read_only_fields = [
             'allocated',
             'barcode_hash',
+            'build',
             'creation_date',
+            'is_building',
             'stocktake_date',
             'stocktake_user',
             'updated',
@@ -486,13 +489,7 @@ class StockItemSerializer(
                 'label': _('Copy Test Results'),
                 'help_text': _('Copy test results from the original stock item'),
                 'default': False,
-            },
-            {
-                'name': 'copy_history',
-                'label': _('Copy History'),
-                'help_text': _('Copy stock history from the original stock item'),
-                'default': False,
-            },
+            }
         ],
     )
 
@@ -502,6 +499,55 @@ class StockItemSerializer(
             raise ValidationError(_('Stock item cannot be created for virtual parts'))
 
         return part
+
+    # Fields which may be set when a StockItem is created,
+    # but may only be changed afterwards via dedicated stock operations.
+    # These operations perform the required validation and stock tracking,
+    # which would otherwise be bypassed by a direct update.
+    UPDATE_PROTECTED_FIELDS = {
+        'part': _('Part cannot be changed - use the "convert" stock action'),
+        'quantity': _(
+            'Quantity cannot be changed directly - use the "count", "add" or "remove" stock actions'
+        ),
+        'location': _(
+            'Location cannot be changed directly - use the "transfer" stock action'
+        ),
+        'belongs_to': _(
+            'Installed item cannot be changed directly - use the "install" or "uninstall" stock actions'
+        ),
+        'customer': _(
+            'Customer cannot be changed directly - use the "assign" stock action or a sales order'
+        ),
+        'sales_order': _(
+            'Sales order cannot be changed directly - stock is assigned via sales order shipments'
+        ),
+        'purchase_order': _(
+            'Purchase order cannot be changed directly - it is set when stock is received'
+        ),
+        'consumed_by': _(
+            'Consuming build order cannot be changed directly - it is set when stock is consumed by a build order'
+        ),
+    }
+
+    def validate(self, data):
+        """Prevent changes to protected fields when updating an existing StockItem.
+
+        Values matching the existing values are accepted (e.g. a client sending
+        the complete object back), but any change to a protected field is rejected.
+        """
+        data = super().validate(data)
+
+        if self.instance is not None and isinstance(self.instance, StockItem):
+            errors = {}
+
+            for field, message in self.UPDATE_PROTECTED_FIELDS.items():
+                if field in data and data[field] != getattr(self.instance, field):
+                    errors[field] = message
+
+            if errors:
+                raise ValidationError(errors)
+
+        return data
 
     def update(self, instance, validated_data):
         """Custom update method to pass the user information through to the instance."""
@@ -526,17 +572,25 @@ class StockItemSerializer(
     @staticmethod
     def annotate_queryset(queryset):
         """Add some extra annotations to the queryset, performing database queries as efficiently as possible."""
+        # Note: 'part' must be loaded via Prefetch (not select_related),
+        # otherwise the select_related cache causes the Prefetch to be skipped,
+        # and the 'category_default_location' annotation is silently lost.
+        # Prefetching also loads each distinct Part (and PartPricing) only once,
+        # rather than once per StockItem row.
         queryset = queryset.prefetch_related(
             'location',
             'sales_order',
             'purchase_order',
             Prefetch(
                 'part',
-                queryset=part_models.Part.objects.annotate(
+                queryset=part_models.Part.objects
+                .annotate(
                     category_default_location=part_filters.annotate_default_location(
                         'category__'
                     )
-                ).prefetch_related(None),
+                )
+                .prefetch_related(None)
+                .select_related('pricing_data'),
             ),
             'parent',
             'part__category',
@@ -544,22 +598,33 @@ class StockItemSerializer(
             'supplier_part__manufacturer_part',
             'customer',
             'belongs_to',
-            'sales_order',
             'consumed_by',
-        ).select_related('part', 'part__pricing_data')
+        )
 
-        # Annotate the queryset with the total allocated to sales orders
+        # Annotate the queryset with the total allocated quantity
+        # Note: this must match the calculation in StockItem.allocation_count()
         queryset = queryset.annotate(
             allocated=Coalesce(
-                SubquerySum('sales_order_allocations__quantity'), Decimal(0)
+                SubquerySum(
+                    'sales_order_allocations__quantity',
+                    filter=Q(
+                        line__order__status__in=SalesOrderStatusGroups.OPEN,
+                        shipment__shipment_date=None,
+                    ),
+                ),
+                Decimal(0),
             )
-            # For now, stock allocated to a transfer order will not impact its availability
-            # + Coalesce(SubquerySum('transfer_order_allocations__quantity'), Decimal(0))
+            + Coalesce(
+                SubquerySum(
+                    'transfer_order_allocations__quantity',
+                    filter=Q(line__order__status__in=TransferOrderStatusGroups.OPEN),
+                ),
+                Decimal(0),
+            )
             + Coalesce(SubquerySum('allocations__quantity'), Decimal(0))
         )
 
         # Annotate the queryset with the number of tracking items
-        queryset = queryset.annotate(tracking_items=SubqueryCount('tracking_info'))
 
         # Add flag to indicate if the StockItem has expired
         queryset = queryset.annotate(
@@ -573,26 +638,27 @@ class StockItemSerializer(
         )
 
         # Add flag to indicate if the StockItem is stale
-        stale_days = get_global_setting('STOCK_STALE_DAYS')
-        stale_date = InvenTree.helpers.current_date() + timedelta(days=stale_days)
-        stale_filter = (
-            StockItem.IN_STOCK_FILTER
-            & ~Q(expiry_date=None)
-            & Q(expiry_date__lt=stale_date)
-        )
-
-        queryset = queryset.annotate(
-            stale=Case(
+        # (always False if stale stock detection is disabled)
+        if (stale_filter := StockItem.get_stale_filter()) is not None:
+            stale_value = Case(
                 When(stale_filter, then=Value(True, output_field=BooleanField())),
                 default=Value(False, output_field=BooleanField()),
             )
-        )
+        else:
+            stale_value = Value(False, output_field=BooleanField())
+
+        queryset = queryset.annotate(stale=stale_value)
 
         # Annotate with the total number of "installed items"
         queryset = queryset.annotate(installed_items=SubqueryCount('installed_parts'))
 
         # Annotate with the total number of "child items" (split stock items)
         queryset = queryset.annotate(child_items=SubqueryCount('children'))
+
+        # Annotate with the "effective" owner (item owner, or inherited from location)
+        queryset = queryset.annotate(
+            effective_owner=stock.filters.annotate_item_owner()
+        )
 
         return queryset
 
@@ -689,8 +755,14 @@ class StockItemSerializer(
         read_only=True, allow_null=True, label=_('Child Items')
     )
     stale = serializers.BooleanField(read_only=True, allow_null=True, label=_('Stale'))
-    tracking_items = serializers.IntegerField(
-        read_only=True, allow_null=True, label=_('Tracking Items')
+
+    effective_owner = serializers.IntegerField(
+        read_only=True,
+        allow_null=True,
+        label=_('Effective Owner'),
+        help_text=_(
+            'Owner of this stock item, or the owner inherited from its location'
+        ),
     )
 
     purchase_price = InvenTree.serializers.InvenTreeMoneySerializer(
@@ -703,6 +775,18 @@ class StockItemSerializer(
         help_text=_('Purchase currency of this stock item')
     )
 
+    consumed_by_detail = OptionalField(
+        serializer_class=BuildBriefSerializer,
+        serializer_kwargs={
+            'label': _('Consumed By'),
+            'source': 'consumed_by',
+            'read_only': True,
+            'allow_null': True,
+        },
+        default_include=False,
+        prefetch_fields=['consumed_by'],
+    )
+
     purchase_order_reference = serializers.CharField(
         source='purchase_order.reference', read_only=True, allow_null=True
     )
@@ -712,6 +796,10 @@ class StockItemSerializer(
     )
 
     tags = common.filters.enable_tags_filter()
+
+    project_code_label = common.filters.enable_project_label_filter()
+
+    project_code_detail = common.filters.enable_project_code_filter()
 
 
 class SerializeStockItemSerializer(serializers.Serializer):
@@ -773,6 +861,7 @@ class SerializeStockItemSerializer(serializers.Serializer):
 
     notes = serializers.CharField(
         required=False,
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         allow_blank=True,
         label=_('Notes'),
         help_text=_('Optional note field'),
@@ -789,6 +878,11 @@ class SerializeStockItemSerializer(serializers.Serializer):
 
         if not item.part.trackable:
             raise ValidationError(_('Serial numbers cannot be assigned to this part'))
+
+        # Serialized items are taken from the source item, which retains its allocations
+        validate_allocation_boundary(
+            data['quantity'], item.quantity, item.allocation_count()
+        )
 
         # Ensure the serial numbers are valid!
         quantity = data['quantity']
@@ -840,7 +934,7 @@ class SerializeStockItemSerializer(serializers.Serializer):
         with (
             transaction.atomic(),
             batch_events(),
-            batch_tracking_entries(),
+            write_batched(),
             batch_offload_tasks(),
         ):
             return (
@@ -876,6 +970,7 @@ class InstallStockItemSerializer(serializers.Serializer):
     )
 
     note = serializers.CharField(
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         label=_('Note'),
         help_text=_('Add transaction note (optional)'),
         required=False,
@@ -920,6 +1015,11 @@ class InstallStockItemSerializer(serializers.Serializer):
                 'quantity': _('Quantity to install must not exceed available quantity')
             })
 
+        # Installed stock is no longer available, so must not be allocated
+        validate_allocation_boundary(
+            quantity, stock_item.quantity, stock_item.allocation_count()
+        )
+
         return data
 
     def save(self):
@@ -956,6 +1056,7 @@ class UninstallStockItemSerializer(serializers.Serializer):
     )
 
     note = serializers.CharField(
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         label=_('Notes'),
         help_text=_('Add transaction note (optional)'),
         required=False,
@@ -991,10 +1092,23 @@ class UninstallStockItemSerializer(serializers.Serializer):
 class StockStatusCustomSerializer(serializers.ChoiceField):
     """Serializer to allow annotating the schema to use int where custom values may be entered."""
 
-    def __init__(self, *args, **kwargs):
-        """Initialize the status selector."""
+    def __init__(self, *args, include_no_change: bool = False, **kwargs):
+        """Initialize the status selector.
+
+        Arguments:
+            include_no_change: If True, prepend a null "No Change" option to the choices
+
+        Note: Choices are evaluated here (rather than being passed in) so that
+        custom states which are added at runtime are available. Declared serializer
+        fields are deep-copied (re-initialized) for each serializer instance.
+        """
         if 'choices' not in kwargs:
-            kwargs['choices'] = stock.status_codes.StockStatus.items(custom=True)
+            choices = list(stock.status_codes.StockStatus.items(custom=True))
+
+            if include_no_change:
+                choices = [(None, _('No Change')), *choices]
+
+            kwargs['choices'] = choices
 
         if 'label' not in kwargs:
             kwargs['label'] = _('Status')
@@ -1134,6 +1248,7 @@ class DisassembleStockItemSerializer(serializers.Serializer):
 
     notes = serializers.CharField(
         required=False,
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         allow_blank=True,
         label=_('Notes'),
         help_text=_('Optional note field'),
@@ -1143,6 +1258,7 @@ class DisassembleStockItemSerializer(serializers.Serializer):
         """Validate the disassembly operation.
 
         - The stock item must be "in stock"
+        - The part must be an assembly
         - Each line must reference a valid BOM item for the part
         - Each BOM item may only be referenced once
         """
@@ -1155,6 +1271,16 @@ class DisassembleStockItemSerializer(serializers.Serializer):
 
         if not item.in_stock:
             raise ValidationError(_('Stock item is unavailable'))
+
+        if not item.part.assembly:
+            raise ValidationError(
+                _('Only stock items for assembly parts can be disassembled')
+            )
+
+        # Disassembled stock is taken from the item, which retains its allocations
+        validate_allocation_boundary(
+            data['quantity'], item.quantity, item.allocation_count()
+        )
 
         items = data.get('items', [])
 
@@ -1301,6 +1427,7 @@ class StockChangeStatusSerializer(serializers.Serializer):
     )
 
     note = serializers.CharField(
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         label=_('Notes'),
         help_text=_('Add transaction note (optional)'),
         required=False,
@@ -1320,59 +1447,25 @@ class StockChangeStatusSerializer(serializers.Serializer):
 
         note = data.get('note', '')
 
-        transaction_notes = []
-
-        now = InvenTree.helpers.current_time()
-
-        # Instead of performing database updates for each item,
-        # perform bulk database updates (much more efficient)
-
         # Pre-cache the custom status values (to reduce DB hits)
         custom_status_codes = StockItem.STATUS_CLASS.custom_values()
 
-        for item in items:
-            # Ignore items which are already in the desired status
-
-            # Careful check for custom status codes also
-            if item.compare_status(status):
-                custom_status = item.get_custom_status()
-                if status == custom_status or custom_status is None:
+        # Audit log entries are written in a single query
+        with write_batched():
+            for item in items:
+                # Ignore items which are already in the desired status
+                if item.compare_status(status, exact=True):
                     continue
 
-            deltas = {'status': status}
+                item.set_status(status, custom_values=custom_status_codes)
 
-            # before save, track old status logical
-            deltas['old_status_logical'] = item.status
-
-            if item.get_custom_status():
-                deltas['old_status'] = item.get_custom_status()
-            else:
-                deltas['old_status'] = item.status
-
-            item.set_status(status, custom_values=custom_status_codes)
-            item.save(add_note=False)
-
-            # after save, can track new status_logical
-            deltas['status_logical'] = item.status
-
-            # Create a new transaction note for each item
-            transaction_notes.append(
-                StockItemTracking(
-                    item=item,
-                    tracking_type=stock.status_codes.StockHistoryCode.EDITED.value,
-                    date=now,
-                    deltas=deltas,
-                    user=user,
-                    notes=note,
-                )
-            )
-
-        # Create tracking entries
-        StockItemTracking.objects.bulk_create(transaction_notes, batch_size=250)
+                # The status change is recorded as a regular update (with the provided note)
+                with audit_event(item, None, notes=note, actor=user):
+                    item.save(add_note=False)
 
 
-class StockLocationTypeSerializer(InvenTree.serializers.InvenTreeModelSerializer):
-    """Serializer for StockLocationType model."""
+class StockLocationTypeBriefSerializer(InvenTree.serializers.InvenTreeModelSerializer):
+    """Serializer for location type writes and embedded stock location details."""
 
     class Meta:
         """Serializer metaclass."""
@@ -1383,6 +1476,19 @@ class StockLocationTypeSerializer(InvenTree.serializers.InvenTreeModelSerializer
         read_only_fields = ['location_count']
 
     location_count = serializers.IntegerField(read_only=True, allow_null=True)
+
+
+class StockLocationTypeSerializer(
+    InvenTree.serializers.FilterableSerializerMixin, StockLocationTypeBriefSerializer
+):
+    """Serializer for the location type endpoints, with optional parameter data."""
+
+    class Meta(StockLocationTypeBriefSerializer.Meta):
+        """Metaclass options."""
+
+        fields = [*StockLocationTypeBriefSerializer.Meta.fields, 'parameters']
+
+    parameters = common.filters.enable_parameters_filter()
 
     @staticmethod
     def annotate_queryset(queryset):
@@ -1409,6 +1515,8 @@ class LocationTreeSerializer(InvenTree.serializers.InvenTreeModelSerializer):
             'structural',
             'sublocations',
         ]
+
+        read_only_fields = ['pathstring']
 
     sublocations = serializers.IntegerField(label=_('Sublocations'), read_only=True)
 
@@ -1466,10 +1574,12 @@ class LocationSerializer(
             'items',
             'sublocations',
             'owner',
+            'effective_owner',
             'icon',
             'custom_icon',
             'structural',
             'external',
+            'exclude_from_stock',
             'location_type',
             # Optional fields
             'location_type_detail',
@@ -1483,11 +1593,12 @@ class LocationSerializer(
         """Annotate extra information to the queryset."""
         # Annotate the number of stock items which exist in this category (including subcategories)
 
-        queryset = queryset.prefetch_related('tags')
+        queryset = queryset.prefetch_related('tags', 'location_type')
 
         queryset = queryset.annotate(
             items=stock.filters.annotate_location_items(),
             sublocations=stock.filters.annotate_sub_locations(),
+            effective_owner=stock.filters.annotate_location_owner(),
         )
 
         return queryset
@@ -1504,6 +1615,15 @@ class LocationSerializer(
     items = serializers.IntegerField(read_only=True, label=_('Stock Items'))
 
     sublocations = serializers.IntegerField(read_only=True, label=_('Sublocations'))
+
+    effective_owner = serializers.IntegerField(
+        read_only=True,
+        allow_null=True,
+        label=_('Effective Owner'),
+        help_text=_(
+            'Owner of this location, or the owner inherited from a parent location'
+        ),
+    )
 
     level = serializers.IntegerField(read_only=True)
 
@@ -1528,76 +1648,9 @@ class LocationSerializer(
     icon = serializers.CharField(read_only=True)
 
     # Detail for location type
-    location_type_detail = StockLocationTypeSerializer(
+    location_type_detail = StockLocationTypeBriefSerializer(
         source='location_type', read_only=True, allow_null=True, many=False
     )
-
-
-@register_importer()
-class StockTrackingSerializer(
-    InvenTree.serializers.FilterableSerializerMixin,
-    DataImportExportSerializerMixin,
-    InvenTree.serializers.InvenTreeModelSerializer,
-):
-    """Serializer for StockItemTracking model."""
-
-    class Meta:
-        """Metaclass options."""
-
-        model = StockItemTracking
-        fields = [
-            'pk',
-            'item',
-            'item_detail',
-            'part',
-            'part_detail',
-            'date',
-            'deltas',
-            'label',
-            'notes',
-            'tracking_type',
-            'user',
-            'user_detail',
-        ]
-        read_only_fields = ['date', 'part', 'user', 'label', 'tracking_type']
-
-    label = serializers.CharField(read_only=True)
-
-    item_detail = OptionalField(
-        serializer_class=StockItemSerializer,
-        serializer_kwargs={
-            'source': 'item',
-            'many': False,
-            'read_only': True,
-            'allow_null': True,
-        },
-        prefetch_fields=['item', 'item__part'],
-    )
-
-    part_detail = OptionalField(
-        serializer_class=part_serializers.PartBriefSerializer,
-        serializer_kwargs={
-            'source': 'part',
-            'many': False,
-            'read_only': True,
-            'allow_null': True,
-        },
-        default_include=False,
-        prefetch_fields=['part'],
-    )
-
-    user_detail = OptionalField(
-        serializer_class=UserSerializer,
-        serializer_kwargs={
-            'source': 'user',
-            'many': False,
-            'read_only': True,
-            'allow_null': True,
-        },
-        prefetch_fields=['user'],
-    )
-
-    deltas = serializers.JSONField(read_only=True)
 
 
 class StockAssignmentItemSerializer(serializers.Serializer):
@@ -1684,6 +1737,7 @@ class StockAssignmentSerializer(serializers.Serializer):
 
     notes = serializers.CharField(
         required=False,
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         allow_blank=True,
         label=_('Notes'),
         help_text=_('Stock assignment notes'),
@@ -1773,6 +1827,7 @@ class StockMergeSerializer(serializers.Serializer):
 
     notes = serializers.CharField(
         required=False,
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         allow_blank=True,
         label=_('Notes'),
         help_text=_('Stock merging notes'),
@@ -1859,12 +1914,51 @@ class StockMergeSerializer(serializers.Serializer):
         )
 
 
-def stock_item_adjust_status_options():
-    """Return a custom set of options for the StockItem status adjustment field.
+def validate_allocation_boundary(
+    quantity, item_quantity, allocated, allow_entire: bool = False
+) -> None:
+    """Ensure that an operation does not take stock which is allocated.
 
-    In particular, include a Null option for the status field.
+    Allocations remain attached to the original stock item when it is split or reduced,
+    so an operation which takes part of an allocated item must not take more than
+    the unallocated quantity - otherwise the remaining allocations are left short.
+
+    Arguments:
+        quantity: The quantity to be taken from the stock item
+        item_quantity: The (current) quantity of the stock item
+        allocated: The total quantity allocated against the stock item
+        allow_entire: If True, taking the entire item is permitted
+            (e.g. a transfer, where the allocations move with the item)
+
+    Raises:
+        ValidationError: Against the 'quantity' field, if the allocation boundary is crossed
     """
-    return [(None, _('No Change')), *stock.status_codes.StockStatus.items(custom=True)]
+    if allocated <= 0:
+        return
+
+    item_quantity = Decimal(item_quantity)
+
+    if allow_entire and quantity >= item_quantity:
+        return
+
+    unallocated = max(item_quantity - Decimal(allocated), Decimal(0))
+
+    if quantity <= unallocated:
+        return
+
+    unallocated = InvenTree.helpers.normalize(unallocated)
+
+    if allow_entire:
+        msg = _(
+            'Stock item is allocated: move the entire quantity, '
+            'or no more than the unallocated quantity ({unallocated})'
+        ).format(unallocated=unallocated)
+    else:
+        msg = _(
+            'Stock item is allocated: quantity must not exceed the unallocated quantity ({unallocated})'
+        ).format(unallocated=unallocated)
+
+    raise ValidationError({'quantity': msg})
 
 
 class StockAdjustmentItemSerializer(serializers.Serializer):
@@ -1893,8 +1987,47 @@ class StockAdjustmentItemSerializer(serializers.Serializer):
         # Either True / False / None
         self.require_in_stock = kwargs.pop('require_in_stock', True)
         self.require_non_zero = kwargs.pop('require_non_zero', False)
+        self.check_allocations = kwargs.pop('check_allocations', False)
 
         super().__init__(*args, **kwargs)
+
+    def validate(self, data):
+        """Validate a single stock adjustment row."""
+        data = super().validate(data)
+
+        if self.check_allocations:
+            self.check_row_allocations(data['pk'], data['quantity'])
+
+        return data
+
+    def check_row_allocations(self, stock_item: StockItem, quantity) -> None:
+        """Prevent a partial move from splitting stock across an allocation boundary.
+
+        Allocated quantities are bulk-fetched by the parent serializer into the
+        '_stock_allocated' context cache. The remaining quantity of each item is
+        tracked in the '_stock_remaining' context cache, as the same item may
+        appear in multiple rows.
+        """
+        allocated_cache = self.context.get('_stock_allocated')
+
+        if allocated_cache is None:
+            allocated = stock_item.allocation_count()
+        else:
+            allocated = allocated_cache.get(stock_item.pk, Decimal(0))
+
+        if allocated <= 0:
+            return
+
+        remaining = self.context.setdefault('_stock_remaining', {})
+        item_qty = remaining.get(stock_item.pk, Decimal(stock_item.quantity))
+
+        validate_allocation_boundary(quantity, item_qty, allocated, allow_entire=True)
+
+        # A partial move splits off unallocated stock, reducing the remaining quantity.
+        # A full move relocates the entire item, which retains its quantity
+        # (and allocations), so any subsequent row is still checked against it.
+        if quantity < item_qty:
+            remaining[stock_item.pk] = item_qty - quantity
 
     pk = PrefetchedPrimaryKeyRelatedField(
         cache_key='_stockitems',
@@ -1917,9 +2050,8 @@ class StockAdjustmentItemSerializer(serializers.Serializer):
                 check_status=False, check_quantity=False, check_in_production=False
             ):
                 raise ValidationError(_('Stock item is not in stock'))
-        elif self.require_in_stock == False:
-            if stock_item.is_in_stock():
-                raise ValidationError(_('Stock item is already in stock'))
+        elif self.require_in_stock == False and stock_item.is_in_stock():
+            raise ValidationError(_('Stock item is already in stock'))
 
         return stock_item
 
@@ -1946,10 +2078,7 @@ class StockAdjustmentItemSerializer(serializers.Serializer):
     )
 
     status = StockStatusCustomSerializer(
-        choices=stock_item_adjust_status_options(),
-        default=None,
-        required=False,
-        allow_blank=True,
+        include_no_change=True, default=None, required=False, allow_blank=True
     )
 
     packaging = serializers.CharField(
@@ -1982,6 +2111,7 @@ class StockAdjustmentSerializer(serializers.Serializer):
 
     notes = serializers.CharField(
         required=False,
+        max_length=StockItem.TRACKING_NOTES_MAX_LENGTH,
         allow_blank=True,
         label=_('Notes'),
         help_text=_('Stock transaction notes'),
@@ -2008,6 +2138,13 @@ class StockAdjustmentSerializer(serializers.Serializer):
                     'part', 'location'
                 )
             }
+
+        if getattr(self.fields['items'].child, 'check_allocations', False):
+            # Bulk-fetch allocated quantities for the per-row allocation boundary check
+            self.context['_stock_allocated'] = StockItem.bulk_allocation_count(
+                self.context.get('_stockitems', {}).values()
+            )
+            self.context['_stock_remaining'] = {}
 
         return super().to_internal_value(data)
 
@@ -2065,7 +2202,7 @@ class StockCountSerializer(StockAdjustmentSerializer):
         with (
             transaction.atomic(),
             batch_events(),
-            batch_tracking_entries(),
+            write_batched(),
             batch_offload_tasks(),
         ):
             for item in items:
@@ -2098,7 +2235,7 @@ class StockAddSerializer(StockAdjustmentSerializer):
         with (
             transaction.atomic(),
             batch_events(),
-            batch_tracking_entries(),
+            write_batched(),
             batch_offload_tasks(),
         ):
             for item in data['items']:
@@ -2132,16 +2269,31 @@ class StockRemoveSerializer(StockAdjustmentSerializer):
         with (
             transaction.atomic(),
             batch_events(),
-            batch_tracking_entries(),
+            write_batched(),
             batch_offload_tasks(),
         ):
-            for item in data['items']:
+            # Ignore items with no stock to remove
+            items = [
+                item
+                for item in data['items']
+                if item['quantity'] is not None and item['quantity'] > 0
+            ]
+
+            # Lock each row first (items are already sorted by pk - deadlock avoidance),
+            # so that the allocation check below sees the current committed quantity
+            items = [item for item in items if item['pk'].lock_quantity()]
+
+            # Fetch allocated quantities for all items at once (3 queries in total),
+            # rather than calling allocation_count() for each item (3 queries per item)
+            allocated = StockItem.bulk_allocation_count([item['pk'] for item in items])
+
+            for item in items:
                 stock_item = item['pk']
                 quantity = item['quantity']
 
-                # Ignore in this case - no stock to remove
-                if quantity is None or quantity <= 0:
-                    continue
+                validate_allocation_boundary(
+                    quantity, stock_item.quantity, allocated.get(stock_item.pk, 0)
+                )
 
                 # Optional fields
                 extra = {}
@@ -2161,7 +2313,9 @@ class StockTransferSerializer(StockAdjustmentSerializer):
 
         fields = ['items', 'notes', 'location']
 
-    items = StockAdjustmentItemSerializer(many=True, require_non_zero=True)
+    items = StockAdjustmentItemSerializer(
+        many=True, require_non_zero=True, check_allocations=True
+    )
 
     location = serializers.PrimaryKeyRelatedField(
         queryset=StockLocation.objects.filter(),
@@ -2194,7 +2348,7 @@ class StockTransferSerializer(StockAdjustmentSerializer):
         with (
             transaction.atomic(),
             batch_events(),
-            batch_tracking_entries(),
+            write_batched(),
             batch_offload_tasks(),
         ):
             for item in items:
@@ -2211,7 +2365,9 @@ class StockTransferSerializer(StockAdjustmentSerializer):
                         kwargs[field_name] = field_value
 
                 if merge:
-                    target = stock_item.find_merge_target(location)
+                    target = stock_item.find_merge_target(
+                        location, status=kwargs.get('status')
+                    )
 
                     if target:
                         merge_kwargs = {
@@ -2241,14 +2397,28 @@ class StockTransferSerializer(StockAdjustmentSerializer):
                             merge_kwargs['transfer_deltas'] = transfer_deltas
                             target.merge_stock_items([piece], **merge_kwargs)
                         else:
-                            transfer_deltas = {'stockitem': stock_item.pk}
+                            transfer_deltas = {'stockitem': stock_item}
 
                             if location:
-                                transfer_deltas['location'] = location.pk
+                                transfer_deltas['location'] = location
 
                             for field_name in StockItem.optional_transfer_fields():
                                 if field_name in kwargs:
                                     transfer_deltas[field_name] = kwargs[field_name]
+
+                            # If the transfer changes the status, persist the transition
+                            # before merging/deleting the item so the status change is audited
+                            if (status := kwargs.get('status')) and not (
+                                stock_item.compare_status(status, exact=True)
+                            ):
+                                if stock_item.set_status(status):
+                                    with audit_event(
+                                        stock_item,
+                                        None,
+                                        notes=notes,
+                                        actor=request.user,
+                                    ):
+                                        stock_item.save(add_note=False)
 
                             merge_kwargs['transfer_deltas'] = transfer_deltas
                             target.merge_stock_items([stock_item], **merge_kwargs)

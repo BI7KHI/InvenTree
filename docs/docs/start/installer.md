@@ -125,7 +125,7 @@ Extra python packages can be installed by setting the environment variable `SETU
 The used database backend can be configured with environment variables (before the first setup) or in the config file after the installation. Check the [configuration section](./config.md#database-options) for more information.
 
 !!! warning "SQLite Performance"
-    SQLite is not recommended for production use, as it is not designed for high concurrency.
+    SQLite is not recommended for production use, as it is not designed for high concurrency. Refer to the [database concurrency](../concepts/concurrency.md#sqlite-limitations) documentation for more information.
 
 ## Moving Data
 
@@ -139,6 +139,9 @@ To change the data storage location, link the new location to `/opt/inventree/da
 - Start up the services again
 
 ## Updating InvenTree
+
+!!! danger "Updating from Pre 1.0.0"
+    If your installation is running a version of InvenTree older than `1.0.0`, you cannot update directly to the current release. See [Updating from Pre 1.0.0](./migrate.md#updating-from-pre-100) for the required intermediate step.
 
 To update InvenTree run the following command, which updates the InvenTree package to the latest version:
 

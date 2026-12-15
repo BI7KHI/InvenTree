@@ -10,9 +10,8 @@ from rest_framework.request import Request
 from common.models import DataOutput, InvenTreeSetting
 from InvenTree.exceptions import log_error
 from InvenTree.tasks import offload_task
-from plugin import PluginMixinEnum
+from plugin import MixinNotImplementedError, PluginMixinEnum
 from plugin.base.label import label as plugin_label
-from plugin.helpers import MixinNotImplementedError
 from report.models import LabelTemplate
 
 
@@ -51,6 +50,9 @@ class LabelPrintingMixin:
         """
         try:
             return label.render(instance, request=request, user=user)
+        except ValidationError:
+            log_error('render_to_pdf', plugin=self.slug)
+            raise
         except Exception:
             log_error('render_to_pdf', plugin=self.slug)
             raise ValidationError(_('Error rendering label to PDF'))
@@ -68,6 +70,9 @@ class LabelPrintingMixin:
         """
         try:
             return label.render_as_string(instance, request=request, user=user)
+        except ValidationError:
+            log_error('render_to_html', plugin=self.slug)
+            raise
         except Exception:
             log_error('render_to_html', plugin=self.slug)
             raise ValidationError(_('Error rendering label to HTML'))
@@ -191,6 +196,7 @@ class LabelPrintingMixin:
                     plugin_label.print_label,
                     self.plugin_slug(),
                     group='plugin',
+                    retry=False,
                     **print_args,
                 )
 

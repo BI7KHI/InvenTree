@@ -12,6 +12,10 @@ The *Account Settings* screen shows configuration options for your user account,
 
 {{ image("settings/user_account.png", "User Account Settings") }}
 
+Edit *Profile Details* to set a *Regional Locale*, for example `en-NL`. Leave it blank to inherit the system regional locale. Your UI language continues to control translations independently, so English UI text can be used with Netherlands formatting. There is no automatic/browser locale option.
+
+Number and currency formatting, calendar labels, and report/label helpers use this preference. Currency selection remains a system setting. In *Display Options*, select *Use regional locale* for *Date Format* to use regional date and time presentation. The existing `YYYY-MM-DD` default and saved date formats remain unchanged; API date values stay in ISO format. The system *Week Starts On* setting similarly takes priority unless set to *Use regional locale*.
+
 ### Display Settings
 
 The *Display Settings* screen shows general display configuration options:
@@ -21,6 +25,7 @@ The *Display Settings* screen shows general display configuration options:
 {{ usersetting("ICONS_IN_NAVBAR") }}
 {{ usersetting("STICKY_HEADER") }}
 {{ usersetting("STICKY_TABLE_HEADER") }}
+{{ usersetting("ROTATE_TABLE_HEADERS") }}
 {{ usersetting("SHOW_SPOTLIGHT") }}
 {{ usersetting("BARCODE_IN_FORM_FIELDS") }}
 {{ usersetting("DATE_DISPLAY_FORMAT") }}
@@ -30,6 +35,7 @@ The *Display Settings* screen shows general display configuration options:
 {{ usersetting("SHOW_FULL_CATEGORY_IN_TABLES")}}
 {{ usersetting("SHOW_BOM_SUBASSEMBLY_LEVELS")}}
 {{ usersetting("ENABLE_LAST_BREADCRUMB") }}
+{{ usersetting("NAVIGATION_TREE_PINNED") }}
 {{ usersetting("SHOW_EXTRA_MODEL_INFO") }}
 {{ usersetting("SHOW_FULL_LOCATION_IN_TABLES") }}
 {{ usersetting("DISPLAY_ITEMS_FINAL_LEVEL") }}
@@ -78,6 +84,4 @@ Settings for label printing and report generation:
 
 | Name | Description | Default | Units |
 | ---- | ----------- | ------- | ----- |
-{{ usersetting("REPORT_INLINE") }}
-{{ usersetting("LABEL_INLINE") }}
 {{ usersetting("LABEL_DEFAULT_PRINTER") }}

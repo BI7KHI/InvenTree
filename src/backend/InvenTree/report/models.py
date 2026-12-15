@@ -18,22 +18,26 @@ from django.template.exceptions import TemplateDoesNotExist, TemplateSyntaxError
 from django.template.loader import render_to_string
 from django.urls import reverse
 from django.utils.translation import gettext_lazy as _
+from django.utils.translation import override
 
 import structlog
 from pypdf import PdfWriter
 
+import common.validators
 import InvenTree.exceptions
 import InvenTree.helpers
-import InvenTree.models
 import InvenTree.ready
 import report.helpers
 import report.validators
+from common.locales import regional_locale_context
 from common.models import DataOutput, RenderChoices, UpdatedUserMixin
+from common.notifications import get_user_language
 from common.settings import get_global_setting
+from company.models import Company
+from generic.models.base import InvenTreeMetadataModel
 from InvenTree.helpers_model import get_base_url
-from InvenTree.models import MetadataMixin
-from plugin import InvenTreePlugin, PluginMixinEnum
-from plugin.registry import registry
+from plugin import InvenTreePlugin, PluginMixinEnum, registry
+from report.security import restricted_db_access
 
 try:
     from weasyprint import HTML
@@ -102,13 +106,19 @@ class TemplateUploadMixin:
     @property
     def template_name(self):
         """Return the filename of the template associated with this model class."""
-        template = getattr(self, self.TEMPLATE_FIELD).name
+        template_file = getattr(self, self.TEMPLATE_FIELD, None)
+        if not template_file or not template_file.name:
+            return ''
+
+        template = template_file.name
         template = template.replace('/', os.path.sep)
         template = template.replace('\\', os.path.sep)
 
-        template = settings.MEDIA_ROOT.joinpath(template)
+        local_path = settings.MEDIA_ROOT.joinpath(template)
+        if local_path.exists():
+            return str(local_path)
 
-        return str(template)
+        return template_file.name
 
     @property
     def extension(self):
@@ -152,6 +162,8 @@ class BaseContextExtension(TypedDict):
         template_name: Name of the report template
         template_revision: Revision of the report template
         user: User who is creating the report (if available)
+        internal_company: The default internal company (if defined) which represents this organization
+        report_vars: Private dict for the {% get_var %} / {% set_var %} template tags
     """
 
     base_url: str
@@ -162,6 +174,8 @@ class BaseContextExtension(TypedDict):
     template_name: str
     template_revision: int
     user: Optional[AbstractUser]
+    internal_company: Optional[Company]
+    report_vars: dict
 
 
 class LabelContextExtension(TypedDict):
@@ -192,9 +206,7 @@ class ReportContextExtension(TypedDict):
     merge: bool
 
 
-class ReportTemplateBase(
-    MetadataMixin, UpdatedUserMixin, InvenTree.models.InvenTreeModel
-):
+class ReportTemplateBase(UpdatedUserMixin, InvenTreeMetadataModel):
     """Base class for reports, labels."""
 
     class ModelChoices(RenderChoices):
@@ -247,7 +259,78 @@ class ReportTemplateBase(
     def generate_filename(self, context, **kwargs) -> str:
         """Generate a filename for this report."""
         template_string = Template(self.filename_pattern)
-        return template_string.render(Context(context))
+
+        user = context.get('user')
+        with (
+            regional_locale_context(user),
+            override(get_user_language(user)),
+            restricted_db_access(),
+        ):
+            return template_string.render(Context(context))
+
+    def get_template_content(self) -> str:
+        """Load template file content directly from storage backend.
+
+        Supports cloud/remote storage (e.g. S3, SFTP) and resolves potential
+        storage prefix mismatches.
+        """
+        template_file = getattr(self, self.TEMPLATE_FIELD, None)
+        if not template_file or not template_file.name:
+            raise TemplateDoesNotExist(getattr(self, 'name', 'template'))
+
+        storage = getattr(template_file, 'storage', default_storage)
+        name = template_file.name
+
+        # Candidates to resolve storage path prefix mismatches
+        candidates = [name]
+        norm_name = name.replace('\\', '/').lstrip('/')
+        if norm_name not in candidates:
+            candidates.append(norm_name)
+
+        location = getattr(storage, 'location', '') or ''
+        location = str(location).replace('\\', '/').strip('/')
+        if location:
+            if norm_name.startswith(f'{location}/'):
+                stripped = norm_name[len(location) + 1 :]
+                if stripped not in candidates:
+                    candidates.append(stripped)
+            else:
+                prefixed = f'{location}/{norm_name}'
+                if prefixed not in candidates:
+                    candidates.append(prefixed)
+
+        if hasattr(self, 'SUBDIR') and self.SUBDIR:
+            subdir_prefix = f'report/{self.SUBDIR}/'
+            if norm_name.startswith(subdir_prefix):
+                short_name = norm_name[len('report/') :]
+                if short_name not in candidates:
+                    candidates.append(short_name)
+
+        file_obj = None
+        for candidate in candidates:
+            try:
+                if storage.exists(candidate):
+                    file_obj = storage.open(candidate, 'r')
+                    break
+            except Exception:
+                pass
+
+        if file_obj is None:
+            try:
+                file_obj = template_file.open('r')
+            except Exception as exc:
+                raise TemplateDoesNotExist(
+                    f"Template '{name}' not found in storage"
+                ) from exc
+
+        try:
+            content = file_obj.read()
+            if isinstance(content, bytes):
+                content = content.decode('utf-8')
+            return content
+        finally:
+            if hasattr(file_obj, 'close'):
+                file_obj.close()
 
     def render_as_string(
         self, instance: models.Model, context: Optional[dict] = None, **kwargs
@@ -264,7 +347,21 @@ class ReportTemplateBase(
         if context is None:
             context = self.get_context(instance, **kwargs)
 
-        return render_to_string(self.template_name, context)
+        user = kwargs.get('user') or context.get('user')
+        with (
+            regional_locale_context(user),
+            override(get_user_language(user)),
+            restricted_db_access(),
+        ):
+            try:
+                return render_to_string(self.template_name, context)
+            except TemplateDoesNotExist:
+                content = self.get_template_content()
+                from django.template import engines
+
+                engine = engines['django']
+                template = engine.from_string(content)
+                return template.render(context)
 
     def render(
         self, instance: models.Model, context: Optional[dict] = None, **kwargs
@@ -330,6 +427,13 @@ class ReportTemplateBase(
         """Return a filter dict which can be applied to the target model."""
         return report.validators.validate_filters(self.filters, model=self.get_model())
 
+    def get_internal_company(self) -> Optional[Company]:
+        """Return the default internal company, cached for the lifetime of this template instance."""
+        if not hasattr(self, '_internal_company'):
+            self._internal_company = Company.get_default_internal()
+
+        return self._internal_company
+
     def base_context(self, **kwargs) -> BaseContextExtension:
         """Return base context data (available to all templates)."""
         return {
@@ -341,6 +445,11 @@ class ReportTemplateBase(
             'template_name': self.name,
             'template_revision': self.revision,
             'user': kwargs.get('user'),
+            'internal_company': self.get_internal_company(),
+            # A private, per-render dict for the {% get_var %} / {% set_var %} tags.
+            # This is discarded once rendering of *this* instance completes,
+            # and is never shared between instances, reports, or requests.
+            'report_vars': {},
         }
 
     def get_context(self, instance: models.Model, **kwargs):
@@ -382,7 +491,10 @@ class ReportTemplate(TemplateUploadMixin, ReportTemplateBase):
         upload_to=rename_template,
         verbose_name=_('Template'),
         help_text=_('Template file'),
-        validators=[FileExtensionValidator(allowed_extensions=['html', 'htm'])],
+        validators=[
+            FileExtensionValidator(allowed_extensions=['html', 'htm']),
+            common.validators.validate_uploaded_file,
+        ],
     )
 
     page_size = models.CharField(
@@ -716,7 +828,10 @@ class LabelTemplate(TemplateUploadMixin, ReportTemplateBase):
         upload_to=rename_template,
         verbose_name=_('Template'),
         help_text=_('Template file'),
-        validators=[FileExtensionValidator(allowed_extensions=['html', 'htm'])],
+        validators=[
+            FileExtensionValidator(allowed_extensions=['html', 'htm']),
+            common.validators.validate_uploaded_file,
+        ],
     )
 
     width = models.FloatField(
@@ -838,10 +953,10 @@ class LabelTemplate(TemplateUploadMixin, ReportTemplateBase):
             if hasattr(plugin, 'after_printing'):
                 plugin.after_printing()
         except ValidationError as e:
-            output.delete()
+            output.mark_failure(error=', '.join(e.messages))
             raise e
         except Exception as e:
-            output.delete()
+            output.mark_failure(error=f'{_("Error printing labels")}: {e}')
             InvenTree.exceptions.log_error('print_labels', plugin=plugin.slug)
             raise ValidationError([_('Error printing labels'), str(e)])
 
@@ -864,7 +979,10 @@ class ReportSnippet(TemplateUploadMixin, models.Model):
         upload_to=rename_template,
         verbose_name=_('Snippet'),
         help_text=_('Report snippet file'),
-        validators=[FileExtensionValidator(allowed_extensions=['html', 'htm'])],
+        validators=[
+            FileExtensionValidator(allowed_extensions=['html', 'htm']),
+            common.validators.validate_uploaded_file,
+        ],
     )
 
     description = models.CharField(
@@ -890,6 +1008,7 @@ class ReportAsset(TemplateUploadMixin, models.Model):
         upload_to=rename_template,
         verbose_name=_('Asset'),
         help_text=_('Report asset file'),
+        validators=[common.validators.validate_uploaded_file],
     )
 
     # Asset description (user facing string, not used internally)

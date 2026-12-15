@@ -17,13 +17,12 @@ from django.core.exceptions import SuspiciousFileOperation, ValidationError
 from django.core.files.storage import default_storage
 from django.db.models import Model
 from django.db.models.query import QuerySet
-from django.utils import translation
+from django.utils.html import conditional_escape, format_html
 from django.utils.safestring import SafeString, mark_safe
 from django.utils.translation import gettext_lazy as _
 
 import lxml.html
-from babel import Locale
-from babel.core import UnknownLocaleError
+import nh3
 from babel.dates import format_date as babel_format_date
 from babel.dates import format_datetime as babel_format_datetime
 from babel.numbers import format_decimal as babel_format_decimal
@@ -39,9 +38,9 @@ import common.models
 import InvenTree.helpers
 import InvenTree.helpers_model
 import report.helpers
+from common.locales import get_locale
 from common.settings import get_global_setting
-from company.models import Company
-from part.models import Part
+from report.security import ReportAccessDenied, is_model_blocked
 
 register = template.Library()
 
@@ -49,20 +48,17 @@ register = template.Library()
 logger = logging.getLogger('inventree')
 
 
-def get_locale(locale: Optional[str] = None) -> Locale:
-    """Resolve and return a babel Locale.
+@register.simple_tag()
+def raise_error(message: str):
+    """Stop rendering a report or label template with an error message.
 
-    Args:
-        locale: Optional locale string (e.g. 'en-us'). Falls back to LANGUAGE_CODE.
+    Arguments:
+        message: The message to include in the validation error.
 
     Raises:
-        ValidationError: If the locale string is invalid.
+        ValidationError: Whenever this tag is evaluated.
     """
-    language = locale or settings.LANGUAGE_CODE
-    try:
-        return Locale.parse(translation.to_locale(language))
-    except (UnknownLocaleError, ValueError) as e:
-        raise ValidationError(f"Invalid locale '{language}' - {e}")
+    raise ValidationError(message)
 
 
 @register.simple_tag()
@@ -128,6 +124,11 @@ def filter_db_model(model_name: str, **kwargs) -> Optional[QuerySet]:
     if model is None:
         return None
 
+    if is_model_blocked(model):
+        raise ReportAccessDenied(
+            'Access to this model is not allowed in report templates'
+        )
+
     queryset = model.objects.all()
 
     return filter_queryset(queryset, **kwargs)
@@ -171,6 +172,53 @@ def getkey(container: dict, key: str, backup_value: Optional[Any] = None) -> Any
         return None
 
     return container.get(key, backup_value)
+
+
+@register.simple_tag(takes_context=True)
+def set_var(context: dict, name: str, value: Any) -> str:
+    """Store a named variable, for later retrieval with get_var.
+
+    Arguments:
+        context: The template context, which should contain a 'report_vars' dictionary.
+        name: The name to store the variable against (must be a string)
+        value: The value to store
+
+    Returns:
+        An empty string - this tag does not render any output
+    """
+    if not isinstance(name, str):
+        logger.warning('set_var() called with non-string name')
+        return ''
+
+    store = context.get('report_vars')
+
+    if isinstance(store, dict):
+        store[name] = value
+    else:
+        logger.warning('set_var() called outside of a valid report context')
+
+    return ''
+
+
+@register.simple_tag(takes_context=True)
+def get_var(context: dict, name: str, backup_value: Optional[Any] = None) -> Any:
+    """Retrieve a named variable previously stored with set_var.
+
+    Arguments:
+        context: The template context, which should contain a 'report_vars' dictionary.
+        name: The name of the variable to retrieve
+        backup_value: Value to return if the variable has not been set (default = None)
+
+    Returns:
+        The stored value, or backup_value if the variable has not been set
+    """
+    store = context.get('report_vars')
+
+    if not isinstance(store, dict):
+        logger.warning('get_var() called outside of a valid report context')
+        return backup_value
+
+    return store.get(name, backup_value)
 
 
 def media_file_exists(path: Path | str) -> bool:
@@ -479,29 +527,49 @@ def encode_svg_image(filename: str, raise_error: bool = False) -> str:
 
 
 @register.simple_tag()
-def part_image(part: Part, preview: bool = False, thumbnail: bool = False, **kwargs):
-    """Return a fully-qualified path for a part image.
+def instance_image(
+    instance: Model, preview: bool = False, thumbnail: bool = False, **kwargs
+) -> str:
+    """Return a fully-qualified path for image of model instance.
 
     Arguments:
-        part: A Part model instance
+        instance: A model instance with an 'image' field
         preview: Return the preview image (default = False)
         thumbnail: Return the thumbnail image (default = False)
+    """
+    if (
+        not instance
+        or not isinstance(instance, Model)
+        or not hasattr(instance, 'image')
+    ):
+        raise ValidationError(_('instance_image tag requires a model with an image'))
+
+    image_filename = InvenTree.helpers.image2name(instance.image, preview, thumbnail)
+
+    if kwargs.get('check_exists') and not media_file_exists(image_filename):
+        raise FileNotFoundError(_('Image file not found') + f": '{image_filename}'")
+
+    return uploaded_image(image_filename, **kwargs)
+
+
+def _model_label(instance):
+    """Get app model label."""
+    meta = getattr(instance, '_meta', None)
+    return getattr(meta, 'label_lower', None)
+
+
+@register.simple_tag()
+def part_image(part: Model, preview: bool = False, thumbnail: bool = False, **kwargs):
+    """Return a fully-qualified path for a part image.
+
+    Deprecated - use 'instance_image' instead.
 
     Raises:
-        TypeError: If provided part is not a Part instance
+        ValidationError: If provided part is not a Part instance
     """
-    if not part or not isinstance(part, Part):
+    if _model_label(part) != 'part.part':
         raise ValidationError(_('part_image tag requires a Part instance'))
-
-    image_filename = InvenTree.helpers.image2name(part.image, preview, thumbnail)
-
-    if kwargs.get('check_exists'):
-        if not media_file_exists(image_filename):
-            raise FileNotFoundError(_('Image file not found') + f": '{image_filename}'")
-
-    return uploaded_image(
-        InvenTree.helpers.image2name(part.image, preview, thumbnail), **kwargs
-    )
+    return instance_image(part, preview=preview, thumbnail=thumbnail, **kwargs)
 
 
 @register.simple_tag()
@@ -658,23 +726,18 @@ def part_parameter(instance, parameter_name):
 
 @register.simple_tag()
 def company_image(
-    company: Company, preview: bool = False, thumbnail: bool = False, **kwargs
+    company: Model, preview: bool = False, thumbnail: bool = False, **kwargs
 ) -> str:
     """Return a fully-qualified path for a company image.
 
-    Arguments:
-        company: A Company model instance
-        preview: Return the preview image (default = False)
-        thumbnail: Return the thumbnail image (default = False)
+    Deprecated - use 'instance_image' instead.
 
     Raises:
         TypeError: If provided company is not a Company instance
     """
-    if type(company) is not Company:
+    if _model_label(company) != 'company.company':
         raise TypeError(_('company_image tag requires a Company instance'))
-    return uploaded_image(
-        InvenTree.helpers.image2name(company.image, preview, thumbnail), **kwargs
-    )
+    return instance_image(company, preview=preview, thumbnail=thumbnail, **kwargs)
 
 
 @register.simple_tag()
@@ -706,9 +769,9 @@ def internal_link(link, text) -> str:
     # If the base URL is not set, just return the text
     if not url:
         logger.warning('Failed to construct absolute URL for internal link')
-        return text
+        return conditional_escape(text)
 
-    return mark_safe(f'<a href="{url}">{text}</a>')
+    return format_html('<a href="{}">{}</a>', url, text)
 
 
 def make_decimal(value: Any) -> Any:
@@ -913,7 +976,7 @@ def render_currency(
         include_symbol: If True, include the currency symbol in the output
         leading: Minimum number of leading digits to render before the decimal point (default = 1)
         fmt: Optional Babel number pattern string. When provided, takes priority over all other formatting options.
-        locale: Optional locale override (e.g. 'en-us', 'de-de'). Defaults to server LANGUAGE_CODE.
+        locale: Optional locale override (e.g. 'en-US', 'de-DE'). Defaults to the user's regional locale, then the system preference.
     """
     if money in [None, '']:
         return '-'
@@ -1056,6 +1119,7 @@ def render_html_text(text: str, **kwargs):
         bold: Boolean, whether bold (or not)
         italic: Boolean, whether italic (or not)
         heading: str, heading level e.g. 'h3'
+        sanitize: Boolean, whether to sanitize the provided text (default = True)
     """
     tags = []
 
@@ -1067,6 +1131,12 @@ def render_html_text(text: str, **kwargs):
 
     if heading := kwargs.get('heading', ''):
         tags.append(heading)
+
+    text = str(text)
+
+    if kwargs.get('sanitize', True):
+        # Remove any unsafe HTML content (e.g. script tags) from the provided text
+        text = nh3.clean(text)
 
     output = ''.join([f'<{tag}>' for tag in tags])
     output += text

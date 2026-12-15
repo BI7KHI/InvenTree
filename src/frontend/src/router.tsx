@@ -1,5 +1,5 @@
 import { lazy } from 'react';
-import { Navigate, Route, Routes } from 'react-router-dom';
+import { Navigate, Route, Routes } from 'react-router';
 
 import { EagerLoadable, Loadable } from './functions/loading';
 import { onLocaleReady } from './functions/localeReady';
@@ -13,6 +13,10 @@ export const LayoutComponent = EagerLoadable(
 );
 export const LoginLayoutComponent = EagerLoadable(
   () => import('./pages/Auth/Layout')
+);
+
+export const PluginRoutes = Loadable(
+  lazy(() => import('./components/plugins/PluginRoutes'))
 );
 
 export const Home = Loadable(lazy(() => import('./pages/Index/Home')));
@@ -50,6 +54,9 @@ export const PartDetail = Loadable(
 
 export const LocationDetail = Loadable(
   lazy(() => import('./pages/stock/LocationDetail'))
+);
+export const LocationTypeDetail = Loadable(
+  lazy(() => import('./pages/stock/LocationTypeDetail'))
 );
 
 export const StockDetail = Loadable(
@@ -185,6 +192,7 @@ export const routes = (
       <Route path='stock/'>
         <Route index element={<Navigate to='location/index/' />} />
         <Route path='location/:id?/*' element={<LocationDetail />} />
+        <Route path='location-type/:id/*' element={<LocationTypeDetail />} />
         <Route path='item/:id/*' element={<StockDetail />} />
         <Route path='transfer-order/:id/*' element={<TransferOrderDetail />} />
       </Route>
@@ -220,6 +228,7 @@ export const routes = (
         <Route path='user/:id/*' element={<UserDetail />} />
         <Route path='group/:id/*' element={<GroupDetail />} />
       </Route>
+      <Route path='plugin/*' element={<PluginRoutes />} />
     </Route>
     <Route
       path='/'

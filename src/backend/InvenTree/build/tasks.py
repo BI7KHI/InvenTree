@@ -40,6 +40,7 @@ def consume_build_stock(
     lines: Optional[list[int]] = None,
     items: Optional[dict] = None,
     user_id: int | None = None,
+    expected: Optional[dict] = None,
     **kwargs,
 ):
     """Consume stock for the specified BuildOrder.
@@ -49,6 +50,10 @@ def consume_build_stock(
         lines: Optional list of BuildLine IDs to consume
         items: Optional dict of BuildItem IDs (and quantities)to consume
         user_id: The ID of the user who initiated the stock consumption
+        expected: Optional dict of BuildItem IDs (and their allocated quantities) at the
+            time of the request. Build items which no longer match are skipped, so that a
+            redelivered task does not consume stock a second time.
+            If not provided (e.g. a task queued by an older version), no check is performed.
     """
     from build.models import Build, BuildItem
 
@@ -71,7 +76,13 @@ def consume_build_stock(
         .distinct()
     )
 
-    build.complete_allocations(build_items, quantities=items, notes=notes, user=user)
+    build.complete_allocations(
+        build_items,
+        quantities=items,
+        notes=notes,
+        user=user,
+        expected_quantities=expected,
+    )
 
 
 @tracer.start_as_current_span('complete_build_allocations')
@@ -110,6 +121,11 @@ def delete_build_outputs(build_id: int, output_ids: list, **kwargs):
     build = Build.objects.get(pk=build_id)
 
     with transaction.atomic():
+        # Lock the build order row first: every operation against this build order
+        # (including the API endpoints) locks the build before any of its outputs,
+        # so that concurrent operations cannot deadlock against each other
+        Build.objects.select_for_update().filter(pk=build_id).first()
+
         for output_id in output_ids:
             # Lock the output row, and re-check that it is still "in production" -
             # it may have been processed already (e.g. by a duplicated task)
@@ -156,6 +172,11 @@ def scrap_build_outputs(
     user = User.objects.filter(pk=user_id).first() if user_id else None
 
     with transaction.atomic():
+        # Lock the build order row first: every operation against this build order
+        # (including the API endpoints) locks the build before any of its outputs,
+        # so that concurrent operations cannot deadlock against each other
+        Build.objects.select_for_update().filter(pk=build_id).first()
+
         for item in outputs:
             # Lock the output row, and re-check that it is still "in production" -
             # it may have been processed already (e.g. by a duplicated task)
@@ -205,6 +226,12 @@ def complete_build_outputs(
         status: Stock status code to assign to completed outputs
         notes: Completion notes
         user_id: PK of the user initiating the action
+
+    Keyword Arguments:
+        auto_allocate: Optional dict of auto-allocation options
+            (see BuildAllocationOptionsSerializer.allocation_kwargs).
+            If provided, untracked stock is automatically allocated to the build
+            for the completed quantity.
     """
     from build.models import Build
     from stock.models import StockItem, StockLocation
@@ -217,7 +244,18 @@ def complete_build_outputs(
 
     required_tests = build.part.getRequiredTests()
 
+    auto_allocate = kwargs.get('auto_allocate')
+
+    # Quantity of build outputs actually completed by this task
+    # (outputs which have already been completed, e.g. by a duplicated task, are skipped)
+    completed_quantity = Decimal(0)
+
     with transaction.atomic():
+        # Lock the build order row first: every operation against this build order
+        # (including the API endpoints) locks the build before any of its outputs,
+        # so that concurrent operations cannot deadlock against each other
+        Build.objects.select_for_update().filter(pk=build_id).first()
+
         for item in outputs:
             # Lock the output row, and re-check that it is still "in production" -
             # it may have been processed already (e.g. by a duplicated task)
@@ -238,14 +276,29 @@ def complete_build_outputs(
                 )
                 continue
 
+            quantity = item.get('quantity')
+
+            # Note: quantity is passed as a float (JSON-serializable task argument)
+            completed_quantity += (
+                Decimal(str(quantity)) if quantity is not None else output.quantity
+            )
+
             build.complete_build_output(
                 output,
                 user,
-                quantity=item.get('quantity'),
+                quantity=quantity,
                 location=location,
                 status=status,
                 notes=notes,
                 required_tests=required_tests,
+            )
+
+        # Optionally allocate untracked stock for the completed quantity.
+        # Performed within the same transaction (and build lock) as the completion,
+        # so that a failure here rolls back the entire operation.
+        if auto_allocate and completed_quantity > 0:
+            build.auto_allocate_untracked_stock(
+                quantity=completed_quantity, **auto_allocate
             )
 
 
@@ -306,7 +359,7 @@ def cancel_build(
         extra_users=build.part.get_subscribers(),
     )
 
-    trigger_event(BuildEvents.CANCELLED, id=build.pk)
+    trigger_event(BuildEvents.CANCELLED, id=build.pk, user_id=user_id)
 
 
 @tracer.start_as_current_span('complete_build')
@@ -349,7 +402,7 @@ def complete_build(build_id: int, user_id: int, trim_allocated_stock: bool = Fal
         build.save()
 
     # Register an event
-    trigger_event(BuildEvents.COMPLETED, id=build.pk)
+    trigger_event(BuildEvents.COMPLETED, id=build.pk, user_id=user_id)
 
     # Notify users that this build has been completed
     targets = [build.issued_by, build.responsible]
@@ -415,24 +468,32 @@ def update_build_order_lines(bom_item_pk: int):
 
     # Iterate through each build, and update the relevant line items
     for bo in builds:
-        # Try to find a matching build order line
-        line = BuildLine.objects.filter(build=bo, bom_item=bom_item).first()
-
         q = bom_item.get_required_quantity(bo.quantity)
 
-        if line:
-            # If the BOM item points to a "virtual" part, delete the BuildLine instance
-            if bom_item.sub_part.virtual:
-                line.delete()
-                continue
+        with transaction.atomic():
+            # Try to find a matching build order line
+            # The row is locked before it is read, as the line is saved in full below:
+            # a stale copy would revert a concurrent update (e.g. the 'consumed' quantity)
+            line = (
+                BuildLine.objects
+                .select_for_update()
+                .filter(build=bo, bom_item=bom_item)
+                .first()
+            )
 
-            # Ensure quantity is correct
-            if line.quantity != q:
-                line.quantity = q
-                line.save()
-        elif not bom_item.sub_part.virtual:
-            # Create a new line item (for non-virtual parts)
-            BuildLine.objects.create(build=bo, bom_item=bom_item, quantity=q)
+            if line:
+                # If the BOM item points to a "virtual" part, delete the BuildLine instance
+                if bom_item.sub_part.virtual:
+                    line.delete()
+                    continue
+
+                # Ensure quantity is correct
+                if line.quantity != q:
+                    line.quantity = q
+                    line.save()
+            elif not bom_item.sub_part.virtual:
+                # Create a new line item (for non-virtual parts)
+                BuildLine.objects.create(build=bo, bom_item=bom_item, quantity=q)
 
     if builds.count() > 0:
         logger.info(
@@ -478,7 +539,7 @@ def check_build_stock(build):
 
         available = max(0, in_stock - allocated)
 
-        required = Decimal(bom_item.quantity) * Decimal(build.quantity)
+        required = bom_item.unit_quantity * Decimal(build.quantity)
 
         if available < required:
             # There is not sufficient stock for this part

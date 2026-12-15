@@ -54,7 +54,7 @@ import {
   useState
 } from 'react';
 import { useFormContext, useWatch } from 'react-hook-form';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { api } from '../App';
 import RemoveRowButton from '../components/buttons/RemoveRowButton';
 import {
@@ -85,7 +85,7 @@ import {
 } from '../hooks/UseGenerator';
 import useStatusCodes from '../hooks/UseStatusCodes';
 import { useGlobalSettingsState } from '../states/SettingsStates';
-import { DuplicateField, TagsField } from './CommonFields';
+import { DuplicateField, ProjectCodeField, TagsField } from './CommonFields';
 
 /**
  * Construct a set of fields for creating / editing a StockItem instance
@@ -244,6 +244,7 @@ export function useStockFields({
       location: {
         // Cannot adjust location for existing stock items
         hidden: !create,
+        exclude: !create,
         value: location,
         onValueChange: (value) => {
           setLocation(value);
@@ -254,7 +255,9 @@ export function useStockFields({
         }
       },
       quantity: {
+        // Cannot adjust quantity for existing stock items
         hidden: !create,
+        exclude: !create,
         description: t`Enter initial quantity for this stock item`,
         onValueChange: (value) => {
           batchGenerator.update({ quantity: value });
@@ -267,14 +270,19 @@ export function useStockFields({
         disabled: partInstance?.trackable == false,
         description: t`Enter serial numbers for new stock (or leave blank)`,
         required: false,
-        hidden: !create,
+        hidden: !create || !partInstance?.trackable,
         placeholderAutofill: true,
         placeholder: serialGenerator.result && `${serialGenerator.result}+`
       },
       serial: {
         placeholderAutofill: true,
         placeholder: serialGenerator.result,
-        disabled: !create && !globalSettings.isSet('STOCK_ALLOW_EDIT_SERIAL'),
+        // If serial editing is disabled, an existing serial number cannot be changed
+        // (but a serial number can still be assigned to an item which does not have one)
+        disabled:
+          !create &&
+          !globalSettings.isSet('STOCK_ALLOW_EDIT_SERIAL') &&
+          !!stockItem?.serial,
         hidden:
           create ||
           partInstance.trackable == false ||
@@ -315,6 +323,7 @@ export function useStockFields({
       packaging: {
         icon: <IconPackage />
       },
+      project_code: ProjectCodeField(),
       tags: TagsField({}),
       link: {
         icon: <IconLink />
@@ -330,6 +339,10 @@ export function useStockFields({
       delete fields.expiry_date;
     }
 
+    if (!globalSettings.isSet('PROJECT_CODES_ENABLED', true)) {
+      delete fields.project_code;
+    }
+
     if (!create) {
       delete fields.serial_numbers;
     }
@@ -342,7 +355,6 @@ export function useStockFields({
           originalId: duplicateStockItem.pk,
           extraFields: {
             copy_notes: { value: true },
-            copy_history: { value: false },
             copy_tests: {
               value: false,
               hidden: !duplicateStockItem?.part_detail?.testable
@@ -1119,14 +1131,11 @@ function useStockItems({
   items?: any[] | any;
   filters?: { [key: string]: any };
 }>) {
+  // Only query the API if the items are not provided directly
   const query = useQuery({
-    enabled: opened,
+    enabled: opened && items === undefined,
     queryKey: ['stockItems', filters],
     queryFn: async () => {
-      if (items !== undefined) {
-        return Array.isArray(items) ? items : [items];
-      }
-
       if (!opened) {
         return [];
       }
@@ -1152,8 +1161,12 @@ function useStockItems({
       return [];
     }
 
+    if (items !== undefined) {
+      return Array.isArray(items) ? items : [items];
+    }
+
     return query.data ?? [];
-  }, [opened, query.data]);
+  }, [opened, items, query.data]);
 }
 
 function ReturnStockMoveButton({
@@ -1161,12 +1174,12 @@ function ReturnStockMoveButton({
   quantity,
   onRemove,
   returnStock
-}: {
+}: Readonly<{
   record: any;
   quantity: StockItemQuantity;
   onRemove: () => void;
   returnStock: boolean;
-}) {
+}>) {
   const form = useFormContext();
 
   return (
@@ -1210,7 +1223,7 @@ function StockOperationsRow({
   transferMerge = false,
   returnStock = false,
   record
-}: {
+}: Readonly<{
   props: TableFieldRowProps;
   transfer?: boolean;
   changeStatus?: boolean;
@@ -1220,7 +1233,7 @@ function StockOperationsRow({
   transferMerge?: boolean;
   returnStock?: boolean;
   record?: any;
-}) {
+}>) {
   const rowId = props.rowId;
 
   const statusOptions: ApiFormFieldChoice[] = useMemo(() => {
@@ -2181,8 +2194,6 @@ export function useDeleteStockItem(props: StockOperationProps) {
 }
 
 export function useStockLocationFields(): ApiFormFieldSet {
-  const globalSettings = useGlobalSettingsState();
-
   const fields: ApiFormFieldSet = {
     parent: {
       description: t`Parent stock location`,
@@ -2195,19 +2206,24 @@ export function useStockLocationFields(): ApiFormFieldSet {
     },
     structural: {},
     external: {},
+    exclude_from_stock: {},
     custom_icon: {
       field_type: 'icon'
     },
     location_type: {}
   };
 
-  // Ownership of a stock location is only relevant if
-  // stock ownership control is enabled
-  if (!globalSettings.isSet('STOCK_OWNERSHIP_CONTROL')) {
-    delete fields.owner;
-  }
-
   return fields;
+}
+
+export function getStockLocationTypeFields(): ApiFormFieldSet {
+  return {
+    name: {},
+    description: {},
+    icon: {
+      field_type: 'icon'
+    }
+  };
 }
 
 // Construct a set of fields for

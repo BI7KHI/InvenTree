@@ -9,6 +9,18 @@ from typing import Optional
 logger = logging.getLogger('inventree')
 
 
+def _new_int(cls, value):
+    """Construct a new int-based enum member with the provided value as its int payload.
+
+    Non-integer values (which are not valid status codes, and are ignored by
+    StatusCode._is_element) fall back to a zero payload.
+    """
+    if isinstance(value, int):
+        return int.__new__(cls, value)
+
+    return int.__new__(cls)
+
+
 class BaseEnum(enum.IntEnum):
     """An `Enum` capable of having its members have docstrings.
 
@@ -16,8 +28,13 @@ class BaseEnum(enum.IntEnum):
     """
 
     def __new__(cls, *args):
-        """Assign values on creation."""
-        obj = object.__new__(cls)
+        """Assign values on creation.
+
+        Note: The underlying int payload must be set (via int.__new__) to match the value,
+        otherwise any operation which uses the raw int (e.g. '!=', '<', bool(), json.dumps)
+        would see 0 for every member.
+        """
+        obj = _new_int(cls, args[0])
         obj._value_ = args[0]
         return obj
 
@@ -51,10 +68,13 @@ class BaseEnum(enum.IntEnum):
         return hash(self.value)
 
     def __ne__(self, obj):
-        """Override inequality operator to allow comparison with int."""
-        if type(self) is type(obj):
-            return super().__ne__(obj)
-        return self.value != obj
+        """Override inequality operator to remain consistent with __eq__."""
+        result = self.__eq__(obj)
+
+        if result is NotImplemented:
+            return result
+
+        return not result
 
 
 class StatusCode(BaseEnum):
@@ -72,7 +92,7 @@ class StatusCode(BaseEnum):
 
     def __new__(cls, *args):
         """Define object out of args."""
-        obj = int.__new__(cls)
+        obj = _new_int(cls, args[0])
         obj._value_ = args[0]
 
         # Normal item definition
@@ -314,11 +334,19 @@ class StatusCodeMixin:
         """Return the custom status code for this object."""
         return getattr(self, f'{self.STATUS_FIELD}_custom_key', None)
 
-    def compare_status(self, status: int) -> bool:
+    def get_effective_status(self) -> int:
+        """Return the custom status code if set, otherwise the logical status code."""
+        custom = self.get_custom_status()
+        return custom if custom is not None else self.get_status()
+
+    def compare_status(self, status: int, exact: bool = False) -> bool:
         """Determine if the current status matches the provided status code.
 
         Arguments:
             status: The status code to compare against
+            exact: If True, compare strictly against the effective status (custom status
+                if set, otherwise logical status). If False (default), match if either
+                the logical status or custom status equals the provided code.
 
         Returns:
             True if the status matches, False otherwise.
@@ -328,6 +356,9 @@ class StatusCodeMixin:
         except (ValueError, TypeError):
             # Value cannot be converted to integer - so it cannot match
             return False
+
+        if exact:
+            return status == self.get_effective_status()
 
         if status == self.get_status():
             return True

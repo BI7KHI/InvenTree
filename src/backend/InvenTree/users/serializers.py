@@ -10,13 +10,26 @@ from django.utils.translation import gettext_lazy as _
 from rest_framework import serializers
 from rest_framework.exceptions import PermissionDenied
 
+import InvenTree.helpers
+from common.locales import (
+    RegionalLocaleInfo,
+    get_regional_locale_info,
+    normalize_locale,
+)
 from InvenTree.serializers import (
     FilterableSerializerMixin,
     InvenTreeModelSerializer,
     OptionalField,
 )
 
-from .models import ApiToken, Owner, RuleSet, UserProfile
+from .models import (
+    ApiToken,
+    Owner,
+    RuleSet,
+    TipResult,
+    UserProfile,
+    default_token_expiry,
+)
 from .permissions import check_user_role, prefetch_rule_sets
 from .ruleset import RULESET_CHOICES, RULESET_PERMISSIONS, RuleSetEnum
 
@@ -142,11 +155,12 @@ class GetAuthTokenSerializer(serializers.Serializer):
         """Meta options for GetAuthTokenSerializer."""
 
         model = ApiToken
-        fields = ['token', 'name', 'expiry']
+        fields = ['token', 'name', 'expiry', 'warning']
 
     token = serializers.CharField(read_only=True)
     name = serializers.CharField()
     expiry = serializers.DateField(read_only=True)
+    warning = serializers.CharField(read_only=True, required=False)
 
 
 class BriefUserProfileSerializer(InvenTreeModelSerializer):
@@ -172,15 +186,38 @@ class BriefUserProfileSerializer(InvenTreeModelSerializer):
 class UserProfileSerializer(BriefUserProfileSerializer):
     """Serializer for the UserProfile model."""
 
+    regional_locale_info = serializers.SerializerMethodField()
+
+    def get_regional_locale_info(self, obj) -> RegionalLocaleInfo:
+        """Return the resolved preference and its calendar conventions."""
+        return get_regional_locale_info(obj.user)
+
+    def validate_regional_locale(self, value):
+        """Accept canonical tags and underscore aliases without a large choice enum."""
+        return normalize_locale(value) if value is not None else None
+
     class Meta(BriefUserProfileSerializer.Meta):
         """Meta options for UserProfileSerializer."""
 
         fields = [
             'language',
+            'regional_locale',
+            'regional_locale_info',
             'theme',
             'widgets',
             *BriefUserProfileSerializer.Meta.fields,
         ]
+
+
+class TipResultSerializer(InvenTreeModelSerializer):
+    """Serializer for the TipResult model."""
+
+    class Meta:
+        """Meta options for TipResultSerializer."""
+
+        model = TipResult
+        fields = ['pk', 'tip_id', 'shown', 'finished', 'updated']
+        read_only_fields = ['pk', 'tip_id', 'updated']
 
 
 class UserSerializer(InvenTreeModelSerializer):
@@ -222,7 +259,7 @@ class ApiTokenSerializer(InvenTreeModelSerializer):
 
         request = self.context.get('request')
         rq_token = get_token_from_request(request)
-        return token.key == rq_token
+        return token.match(rq_token)
 
     class Meta:
         """Meta options for ApiTokenSerializer."""
@@ -240,7 +277,35 @@ class ApiTokenSerializer(InvenTreeModelSerializer):
             'user',
             'user_detail',
             'in_use',
+            'revoked_by',
+            'revoked_by_detail',
+            'issued_by',
+            'issued_by_detail',
+            'token_version',
+            'revocation_reason',
+            'warning',
         ]
+        read_only_fields = [
+            'last_seen',
+            'revoked',
+            'revoked_by',
+            'issued_by',
+            'token_version',
+            'revocation_reason',
+            'warning',
+        ]
+
+    def validate_expiry(self, expiry):
+        """Ensure that the expiry date is within the allowed token lifetime."""
+        if expiry < InvenTree.helpers.current_date():
+            raise serializers.ValidationError(_('Expiry date cannot be in the past'))
+
+        if expiry > default_token_expiry():
+            raise serializers.ValidationError(
+                _('Expiry date cannot be more than 365 days in the future')
+            )
+
+        return expiry
 
     def validate(self, data):
         """Validate the data for the serializer."""
@@ -262,6 +327,13 @@ class ApiTokenSerializer(InvenTreeModelSerializer):
         return super().validate(data)
 
     user_detail = UserSerializer(source='user', read_only=True)
+    revoked_by_detail = UserSerializer(
+        source='revoked_by', read_only=True, allow_null=True
+    )
+    issued_by_detail = UserSerializer(
+        source='issued_by', read_only=True, allow_null=True
+    )
+    warning = serializers.CharField(read_only=True, allow_null=True)
 
 
 class GroupSerializer(FilterableSerializerMixin, InvenTreeModelSerializer):
@@ -324,9 +396,13 @@ class ExtendedUserSerializer(UserSerializer):
             'is_superuser',
             'is_active',
             'profile',
+            'tips',
         ]
 
-        read_only_fields = [*UserSerializer.Meta.read_only_fields, 'groups']
+        read_only_fields = [*UserSerializer.Meta.read_only_fields, 'groups', 'tips']
+
+    # 'group_ids' is a write-only serializer field which does not exist on the model
+    SKIP_CREATE_FIELDS = ['group_ids']
 
     groups = GroupSerializer(many=True, read_only=True)
 
@@ -351,6 +427,15 @@ class ExtendedUserSerializer(UserSerializer):
 
     profile = BriefUserProfileSerializer(many=False, read_only=True)
 
+    tips = serializers.SerializerMethodField()
+
+    def get_tips(self, user: User) -> list[dict]:
+        """Return the user's known tip results, creating missing records first."""
+        TipResult.backfill(user)
+        return TipResultSerializer(
+            user.tip_results.all(), many=True, context=self.context
+        ).data
+
     def validate_is_superuser(self, value):
         """Only a superuser account can adjust this value!"""
         request_user = self.context['request'].user
@@ -360,6 +445,32 @@ class ExtendedUserSerializer(UserSerializer):
                 raise PermissionDenied({
                     'is_superuser': _('Only a superuser can adjust this field')
                 })
+
+        return value
+
+    def validate_email(self, value):
+        """Ensure that the email address is not already in use by another user.
+
+        Email-based flows (password reset, login link) look users up by email,
+        and fail silently if more than one user has the same address.
+        """
+        if not value:
+            return value
+
+        from allauth.account.models import EmailAddress
+
+        users = User.objects.filter(email__iexact=value)
+        addresses = EmailAddress.objects.filter(email__iexact=value)
+
+        # Ignore addresses which already belong to the user being updated
+        if self.instance is not None:
+            users = users.exclude(pk=self.instance.pk)
+            addresses = addresses.exclude(user=self.instance)
+
+        if users.exists() or addresses.exists():
+            raise serializers.ValidationError(
+                _('A user with this email address already exists')
+            )
 
         return value
 
@@ -415,6 +526,7 @@ class MeUserSerializer(FilterableSerializerMixin, ExtendedUserSerializer):
             *(f for f in ExtendedUserSerializer.Meta.fields if f != 'group_ids'),
             'roles',
             'permissions',
+            'tips',
         ]
 
         read_only_fields = [
@@ -433,7 +545,7 @@ class MeUserSerializer(FilterableSerializerMixin, ExtendedUserSerializer):
     # they were previously served as a single '/user/me/roles/' response.
     roles = OptionalField(
         serializer_class=serializers.SerializerMethodField,
-        serializer_kwargs={'read_only': True},
+        serializer_kwargs={'allow_null': True, 'read_only': True},
         filter_name='roles',
     )
 
@@ -451,7 +563,21 @@ class MeUserSerializer(FilterableSerializerMixin, ExtendedUserSerializer):
         """Permissions associated with the user."""
         return get_user_permissions(user)
 
-    # Redefine the fields from ExtendedUserSerializer, to ensure they are marked as read-only
+    # Redefine the fields from ExtendedUserSerializer, to ensure they are marked as read-only.
+    # Note: Meta.read_only_fields has no effect on explicitly declared fields.
+
+    # Username is used as the identity key by LDAP / remote-user login,
+    # so a user must not be able to change their own username.
+    username = serializers.CharField(
+        label=_('Username'), help_text=_('Username'), read_only=True
+    )
+
+    # Email changes must not bypass email verification or the uniqueness checks
+    # relied upon by email-based flows (password reset, login link)
+    email = serializers.EmailField(
+        label=_('Email'), help_text=_('Email address of the user'), read_only=True
+    )
+
     is_staff = serializers.BooleanField(
         label=_('Staff'),
         help_text=_('Does this user have staff permissions'),
@@ -507,6 +633,8 @@ class UserCreateSerializer(ExtendedUserSerializer):
                 _('You do not have permission to create users')
             )
 
+        # Note: duplicate email addresses are rejected by ExtendedUserSerializer.validate_email
+
         # Generate a random password
         password = make_random_password(length=14)
         attrs.update({'password': password})
@@ -514,15 +642,30 @@ class UserCreateSerializer(ExtendedUserSerializer):
 
     def create(self, validated_data):
         """Send an e email to the user after creation."""
+        from allauth.account.models import EmailAddress
+
         from InvenTree.helpers_model import get_base_url
         from InvenTree.tasks import email_user, offload_task
 
         base_url = get_base_url()
 
+        # Extract the groups to assign to the new user
+        groups = validated_data.pop('group_ids', None)
+
         instance = super().create(validated_data)
+
+        if groups is not None:
+            instance.groups.set(groups)
+
+        # Create the EmailAddress entry for the user
+        if instance.email:
+            EmailAddress.objects.create(
+                user=instance, email=instance.email, primary=True, verified=False
+            )
 
         # Make sure the user cannot login until they have set a password
         instance.set_unusable_password()
+        instance.save(update_fields=['password'])
 
         message = (
             _('Your account has been created.')

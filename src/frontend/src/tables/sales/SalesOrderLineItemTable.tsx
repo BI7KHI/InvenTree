@@ -10,7 +10,7 @@ import {
 } from '@tabler/icons-react';
 import type { DataTableRowExpansionProps } from 'mantine-datatable';
 import { type ReactNode, useCallback, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 
 import { ActionButton } from '@lib/components/ActionButton';
 import { ProgressBar } from '@lib/components/ProgressBar';
@@ -107,7 +107,10 @@ export default function SalesOrderLineItemTable({
     fields: importSessionFields,
     onFormSuccess: (response: any) => {
       openImporter(response.pk, {
-        onClose: table.refreshTable
+        onClose: () => {
+          table.refreshTable();
+          orderDetailRefresh();
+        }
       });
     }
   });
@@ -597,7 +600,7 @@ export default function SalesOrderLineItemTable({
           modelType: ModelType.part,
           modelId: record.part,
           navigate: navigate,
-          hidden: !user.hasViewRole(UserRoles.part)
+          hidden: !user.hasViewVisible(UserRoles.part)
         })
       ];
     },

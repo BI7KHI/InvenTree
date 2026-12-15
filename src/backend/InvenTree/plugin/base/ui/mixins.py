@@ -22,6 +22,8 @@ FeatureType = Literal[
     'template_preview',  # Custom template preview
     'navigation',  # Custom navigation items
     'primary_action',  # Custom primary action buttons
+    'route',  # Custom react router path
+    'table_action',  # Actions for a table and its selected records
 ]
 
 
@@ -108,6 +110,8 @@ class UserInterfaceMixin:
             'template_editor': self.get_ui_template_editors,
             'template_preview': self.get_ui_template_previews,
             'primary_action': self.get_ui_primary_actions,
+            'route': self.get_ui_routes,
+            'table_action': self.get_ui_table_actions,
         }
 
         if feature_type in feature_map:
@@ -206,6 +210,24 @@ class UserInterfaceMixin:
         # Default implementation returns an empty list
         return []
 
+    def get_ui_table_actions(
+        self, request: Request, context: dict, **kwargs
+    ) -> list[UIFeature]:
+        """Return actions for a table header.
+
+        Args:
+            request: HTTP request (including the current user).
+            context: Query parameters: location, model_type, table_url and
+                optional table_id. The selected items are not sent here; the
+                client supplies them to the action handler when clicked.
+
+        Returns:
+            Custom actions available in this table. An action's source must
+            export getFeature (or specify another function in the source URL).
+            Options may include color and requires_selection (default True).
+        """
+        return []
+
     def get_ui_primary_actions(
         self, request: Request, context: dict, **kwargs
     ) -> list[UIFeature]:
@@ -215,12 +237,17 @@ class UserInterfaceMixin:
             request: HTTPRequest object (including user information)
             context: Additional context data provided by the UI (query parameters)
 
+        The context data provided by the UI includes:
+            - location: The URL path of the current page
+            - target_model: The model type (or page key) of the current page, e.g. 'part' or 'purchasing' (if available)
+            - target_id: The primary key of the instance displayed on the current page (if available)
+
         Returns:
             list: A list of custom primary action buttons to be injected into the UI
         """
         # Sample code to render conditional primary action button based on context
         # items = []
-        # if self.my_assert_function(context):
+        # if context.get('target_model') == 'part' and context.get('target_id'):
         #     items.append({
         #         'key': 'sample-primary-action',
         #         'title': 'Sample Primary Action',
@@ -230,4 +257,8 @@ class UserInterfaceMixin:
         # return items
 
         # Default implementation returns an empty list
+        return []
+
+    def get_ui_routes(self, request, context, **kwargs):
+        """Return a list of custom React routes."""
         return []

@@ -55,13 +55,16 @@ export default function UserSettings() {
               'ICONS_IN_NAVBAR',
               'STICKY_HEADER',
               'STICKY_TABLE_HEADER',
+              'ROTATE_TABLE_HEADERS',
               'ENABLE_PREVIEW_PANEL',
               'SHOW_SPOTLIGHT',
               'BARCODE_IN_FORM_FIELDS',
               'DATE_DISPLAY_FORMAT',
               'FORMS_CLOSE_USING_ESCAPE',
               'DISPLAY_STOCKTAKE_TAB',
+              'DISPLAY_HISTORY_TAB',
               'ENABLE_LAST_BREADCRUMB',
+              'NAVIGATION_TREE_PINNED',
               'SHOW_EXTRA_MODEL_INFO',
               'SHOW_FULL_LOCATION_IN_TABLES',
               'SHOW_FULL_CATEGORY_IN_TABLES',
@@ -110,22 +113,24 @@ export default function UserSettings() {
         label: t`Notifications`,
         icon: <IconBellCog />,
         content: (
-          <PluginSettingsGroup
-            mixin='notification'
-            global={false}
-            message={t`The settings below are specific to each available notification method`}
-          />
+          <Stack gap='xs'>
+            {/* Error reports are only sent to staff users */}
+            {user?.is_staff && (
+              <UserSettingList keys={['NOTIFICATION_ERROR_REPORT']} />
+            )}
+            <PluginSettingsGroup
+              mixin='notification'
+              global={false}
+              message={t`The settings below are specific to each available notification method`}
+            />
+          </Stack>
         )
       },
       {
         name: 'reporting',
         label: t`Reporting`,
         icon: <IconFileAnalytics />,
-        content: (
-          <UserSettingList
-            keys={['REPORT_INLINE', 'LABEL_INLINE', 'LABEL_DEFAULT_PRINTER']}
-          />
-        )
+        content: <UserSettingList keys={['LABEL_DEFAULT_PRINTER']} />
       },
       {
         name: 'plugins',
@@ -136,7 +141,7 @@ export default function UserSettings() {
         )
       }
     ];
-  }, []);
+  }, [user]);
 
   if (!isLoggedIn()) {
     return <Skeleton />;

@@ -7,26 +7,24 @@ import {
   Paper,
   Tabs,
   Text,
-  Tooltip,
-  UnstyledButton
+  Tooltip
 } from '@mantine/core';
 import { useDisclosure, useDocumentVisibility } from '@mantine/hooks';
 import { IconBell, IconSearch, IconUserBolt } from '@tabler/icons-react';
 import { useQuery } from '@tanstack/react-query';
+import { lazy } from 'react';
 import { type ReactNode, useEffect, useMemo, useState } from 'react';
-import { useMatch, useNavigate } from 'react-router-dom';
+import { Link, matchPath, useLocation, useMatch } from 'react-router';
+import { Loadable } from '../../functions/loading';
 
 import { ApiEndpoints } from '@lib/enums/ApiEndpoints';
 import { apiUrl } from '@lib/functions/Api';
 import { useInvenTreeHotkeys } from '@lib/functions/Events';
-import { getBaseUrl } from '@lib/functions/Navigation';
-import { navigateToLink } from '@lib/functions/Navigation';
 import { t } from '@lingui/core/macro';
 import { useShallow } from 'zustand/react/shallow';
 import { api } from '../../App';
 import type { NavigationUIFeature } from '../../components/plugins/PluginUIFeatureTypes';
 import { getNavTabs } from '../../defaults/links';
-import { generateUrl } from '../../functions/urls';
 import { usePluginUIFeature } from '../../hooks/UsePluginUIFeature';
 import * as classes from '../../main.css';
 import { useLocalState } from '../../states/LocalState';
@@ -43,7 +41,8 @@ import { MainMenu } from './MainMenu';
 import { NavHoverMenu } from './NavHoverMenu';
 import { NavigationDrawer } from './NavigationDrawer';
 import { NotificationDrawer } from './NotificationDrawer';
-import { SearchDrawer } from './SearchDrawer';
+
+const SearchDrawer = Loadable(lazy(() => import('./SearchDrawer')));
 
 export function Header() {
   const [setNavigationOpen, navigationOpen] = useLocalState(
@@ -177,7 +176,7 @@ export function Header() {
       />
       <Container className={classes.layoutHeaderSection} size='100%'>
         <Group justify='space-between'>
-          <Group>
+          <Group id='tip-ftu-nav1'>
             <NavHoverMenu openDrawer={openNavDrawer} />
             <NavTabs />
           </Group>
@@ -193,12 +192,15 @@ export function Header() {
                 onClick={openSearchDrawer}
                 variant='transparent'
                 aria-label='open-search'
+                id='tip-ftu-search'
               >
                 <IconSearch />
               </ActionIcon>
             </Tooltip>
             {userSettings.isSet('SHOW_SPOTLIGHT') && <SpotlightButton hotkey />}
-            {globalSettings.isSet('BARCODE_ENABLE') && <ScanButton hotkey />}
+            {globalSettings.isSet('BARCODE_ENABLE') && (
+              <ScanButton hotkey id='tip-ftu-barcode' />
+            )}
             <Indicator
               radius='lg'
               size='18'
@@ -212,6 +214,7 @@ export function Header() {
                   onClick={openNotificationDrawer}
                   variant='transparent'
                   aria-label='open-notifications'
+                  id='tip-ftu-notif'
                 >
                   <IconBell />
                 </ActionIcon>
@@ -247,11 +250,12 @@ export function Header() {
 
 function NavTabs() {
   const user = useUserState();
-  const navigate = useNavigate();
   const match = useMatch(':tabName/*');
   const tabValue = match?.params.tabName;
   const navTabs = getNavTabs(user);
   const userSettings = useUserSettingsState();
+  // Get the current URL
+  const location = useLocation();
 
   const withIcons: boolean = useMemo(
     () => userSettings.isSet('ICONS_IN_NAVBAR', false),
@@ -262,6 +266,21 @@ function NavTabs() {
     featureType: 'navigation',
     context: {}
   });
+
+  // Find dynamic navigation URLs that match the current location, with a preference towards more specific URLs.
+  const dynamicTabValue = extraNavs
+    .filter((nav) =>
+      matchPath(
+        {
+          path: `/${nav.options.options.url}`,
+          end: false
+        },
+        location.pathname
+      )
+    )
+    .sort(
+      (a, b) => b.options.options.url.length - a.options.options.url.length
+    )[0]?.options.key;
 
   const tabs: ReactNode[] = useMemo(() => {
     const _tabs: ReactNode[] = [];
@@ -278,22 +297,15 @@ function NavTabs() {
         <Tabs.Tab
           value={tab.name}
           key={tab.name}
+          renderRoot={(props) => <Link {...props} to={`/${tab.name}`} />}
           leftSection={
             withIcons &&
             tab.icon && (
               <ActionIcon variant='transparent'>{tab.icon}</ActionIcon>
             )
           }
-          onClick={(event: any) =>
-            navigateToLink(`/${tab.name}`, navigate, event)
-          }
         >
-          <UnstyledButton
-            component={'a'}
-            href={generateUrl(`/${getBaseUrl()}/${tab.name}`)}
-          >
-            {tab.title}
-          </UnstyledButton>
+          {tab.title}
         </Tabs.Tab>
       );
     });
@@ -301,11 +313,11 @@ function NavTabs() {
     extraNavs.forEach((nav) => {
       _tabs.push(
         <Tabs.Tab
-          value={nav.options.title}
+          value={nav.options.key}
           key={nav.options.key}
-          onClick={(event: any) =>
-            navigateToLink(nav.options.options.url, navigate, event)
-          }
+          renderRoot={(props) => (
+            <Link {...props} to={nav.options.options.url} />
+          )}
         >
           {nav.options.title}
         </Tabs.Tab>
@@ -323,7 +335,9 @@ function NavTabs() {
         list: classes.tabsList,
         tab: classes.tab
       }}
-      value={tabValue}
+      // Select either a static or dynamic tab to be highlighted.
+      value={dynamicTabValue ?? tabValue}
+      id='tip-ftu-nav3'
     >
       <Tabs.List>{tabs.map((tab) => tab)}</Tabs.List>
     </Tabs>

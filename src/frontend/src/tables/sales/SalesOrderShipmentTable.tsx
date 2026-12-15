@@ -5,7 +5,7 @@ import {
   IconTruckDelivery
 } from '@tabler/icons-react';
 import { useCallback, useMemo, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 
 import { AddItemButton } from '@lib/components/AddItemButton';
 import {
@@ -158,6 +158,12 @@ export default function SalesOrderShipmentTable({
         title: t`Items`
       },
       {
+        accessor: 'contact_detail.name',
+        title: t`Contact`,
+        switchable: true,
+        sortable: false
+      },
+      {
         accessor: 'checked',
         title: t`Checked`,
         filter: 'checked',
@@ -263,7 +269,7 @@ export default function SalesOrderShipmentTable({
           hidden:
             !record.order ||
             !showOrderInfo ||
-            !user.hasViewRole(UserRoles.sales_order),
+            !user.hasViewVisible(UserRoles.sales_order),
           navigate: navigate
         })
       ];

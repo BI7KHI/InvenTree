@@ -1,4 +1,4 @@
-import { DefaultFallback } from '@lib/components/Boundary';
+import { Boundary } from '@lib/components/Boundary';
 import { StylishText } from '@lib/components/StylishText';
 import { ApiEndpoints } from '@lib/enums/ApiEndpoints';
 import { apiUrl } from '@lib/functions/Api';
@@ -22,7 +22,6 @@ import {
   TextInput
 } from '@mantine/core';
 import { hideNotification, showNotification } from '@mantine/notifications';
-import { ErrorBoundary } from '@sentry/react';
 import {
   IconAlertCircle,
   IconAt,
@@ -32,6 +31,7 @@ import {
 import { useQuery } from '@tanstack/react-query';
 import { useCallback, useMemo, useState } from 'react';
 import { useShallow } from 'zustand/react/shallow';
+import { getRegionalLocale } from '../../../../contexts/RegionalLocaleContext';
 import { ProviderLogin, authApi } from '../../../../functions/auth';
 import { useServerApiState } from '../../../../states/ServerApiState';
 import { useUserState } from '../../../../states/UserState';
@@ -44,16 +44,6 @@ export function SecurityContent() {
   );
 
   const user = useUserState();
-
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-
-  const onError = useCallback(
-    (error: unknown, componentStack: string | undefined, eventId: string) => {
-      console.error(`ERR: Error rendering component: ${error}`);
-      setErrorMessage(error instanceof Error ? error.message : String(error));
-    },
-    []
-  );
 
   return (
     <Stack>
@@ -97,14 +87,9 @@ export function SecurityContent() {
             <StylishText size='lg'>{t`Access Tokens`}</StylishText>
           </Accordion.Control>
           <Accordion.Panel>
-            <ErrorBoundary
-              fallback={
-                <DefaultFallback title={'API Table'} error={errorMessage} />
-              }
-              onError={onError}
-            >
+            <Boundary label='API Table'>
               <ApiTokenTable only_myself />
-            </ErrorBoundary>
+            </Boundary>
           </Accordion.Panel>
         </Accordion.Item>
         {user.isSuperuser() && (
@@ -153,8 +138,8 @@ function AuthContextSection() {
           </Table.Tr>
         </Table.Thead>
         <Table.Tbody>
-          {auth_context?.methods?.map((method: any, index: number) => (
-            <Table.Tr key={`auth-method-${index}`}>
+          {auth_context?.methods?.map((method: any) => (
+            <Table.Tr key={`auth-method-${method.at}-${method.method}`}>
               <Table.Td>{parseDate(method.at)}</Table.Td>
               <Table.Td>{method.method}</Table.Td>
             </Table.Tr>
@@ -415,4 +400,6 @@ function ProviderSection({
 }
 
 export const parseDate = (date: number) =>
-  date == null ? 'Never' : new Date(date * 1000).toLocaleString();
+  date == null
+    ? 'Never'
+    : new Date(date * 1000).toLocaleString(getRegionalLocale());

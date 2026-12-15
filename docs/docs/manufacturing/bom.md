@@ -26,6 +26,7 @@ A BOM for a particular assembly is comprised of a number (zero or more) of BOM "
 | Rounding Multiple | A value which indicates that the required quantity should be rounded up to the nearest multiple of this value. |
 | Consumable | A boolean field which indicates whether this BOM Line Item is *consumable* |
 | Inherited | A boolean field which indicates whether this BOM Line Item will be "inherited" by BOMs for parts which are a variant (or sub-variant) of the part for which this BOM is defined. |
+| Allow Variants | A boolean field which indicates whether stock items for [variants](../part/template.md) of the specified part can be allocated against this BOM Line Item. |
 | Optional | A boolean field which indicates if this BOM Line Item is "optional" |
 | Note | Optional note field for additional information
 
@@ -77,6 +78,9 @@ An assembly requires 4 pieces of tubing, each 500mm long, with 5% attrition:
 !!! note "Default Behavior"
     When `piece_count` is left at its default value of 1, the BOM line item behaves exactly as it did before this feature was introduced. Existing BOMs are unaffected.
 
+!!! info "Where Piece Count Applies"
+    The total material per assembly (`quantity x piece_count`) is used wherever InvenTree calculates component requirements for an assembly, including the [required build quantity](./required.md), the *Can Build* quantity, [BOM pricing](../part/pricing.md#bom-pricing), and the *Total Quantity* column of the [BOM Exporter](../plugins/builtin/bom_exporter.md).
+
 !!! tip "When to Use Piece Count"
     Use `piece_count` when you are cutting or dividing a material into multiple identical pieces. If each piece has a different length, create separate BOM line items instead.
 
@@ -104,6 +108,20 @@ Where alternative parts can be used when building an assembly, these parts are a
 
 !!! tip "Available Quantity"
     When calculating the *available quantity* of a particular line item in a BOM, stock quantities associated with substitute parts are included in the calculation.
+
+### Allow Variants
+
+If a BOM line item is marked as *Allow Variants*, then stock items for any [variant](../part/template.md) of the specified part (including nested variants) may be allocated against this line item when building the assembly. If substitute parts are also specified for the line item, stock for variants of those substitute parts may also be allocated.
+
+For example, if a BOM line item specifies the template part *Widget*, and *Allow Variants* is enabled, stock for *Widget-Blue* or *Widget-Red* can be allocated to a build order to fulfil this line item.
+
+If *Allow Variants* is disabled (the default), only stock for the exact part specified (or any substitute parts) can be allocated.
+
+!!! info "Trackable Parts"
+    A variant (or substitute) part can only be allocated if its *trackable* status matches that of the part specified in the BOM line item.
+
+!!! warning "Revisions"
+    Part [revisions](../part/revision.md) are not variants. Enabling *Allow Variants* does not allow stock for a different revision of the specified part to be allocated. To allow this, add the other revision as a [substitute](#substitute-bom-line-items) part.
 
 ### Inherited BOM Line Items
 
@@ -187,6 +205,47 @@ Select a part in the list and click on "Add Substitute" button to confirm.
 ## Multi Level BOMs
 
 Multi-level (hierarchical) BOMs are natively supported by InvenTree. A Bill of Materials (BOM) can contain sub-assemblies which themselves have a defined BOM. This can continue for an unlimited number of levels.
+
+### Nested BOM View
+
+The BOM table can display the BOM for any sub-assembly directly within the parent BOM. Any line item which references an assembled part displays a {{ icon("chevron-right") }} icon next to the part name. Click on this icon to load the BOM for that sub-assembly, which is inserted into the table directly below the sub-assembly line item.
+
+Sub-assembly line items share the same columns as the top-level BOM, and are indicated by:
+
+- An indent and a {{ icon("corner-down-right") }} icon in the *Component* column, showing the depth of each line item within the BOM hierarchy
+- *Italic* text, to distinguish them from the line items defined for the top-level assembly
+
+Sub-assemblies within a sub-assembly can be expanded in the same way, for any number of levels. Click on the {{ icon("chevron-down") }} icon to collapse a sub-assembly again.
+
+{{ image("build/bom_nested.png", "Nested BOM View") }}
+
+#### Calculated Values
+
+For sub-assembly line items, some columns are calculated relative to a single unit of the *top-level* assembly, rather than a single unit of the sub-assembly. Each of these columns displays the calculation underneath the calculated value:
+
+| Column | Calculation | Example |
+| --- | --- | --- |
+| Quantity | The line item quantity, multiplied by the quantity of each upstream sub-assembly | `4 × 3` |
+| Total Price | The total price for the sub-assembly, multiplied by the quantity of each upstream sub-assembly | `3 × ($1.12 - $2.44)` |
+| Can Build | The number of sub-assemblies which can be built, divided by the quantity of each upstream sub-assembly | `120 ÷ 3` |
+
+In the example above, the *Doohickey* sub-assembly is required three times for each top-level assembly. Each *Doohickey* requires four *M3x8 Torx* screws, so twelve screws are required in total. Where there are multiple levels of sub-assemblies, the quantity of each level is included in the calculation (e.g. `19 × 1 × 3`).
+
+Other columns (such as *Available Stock*) display the same values as they would in the BOM for the sub-assembly itself.
+
+!!! info "Setup Quantity and Attrition"
+    The calculated quantity values are based on the line item quantities only. The quantity of each upstream sub-assembly includes its [piece count](#piece-count-cut-to-length-parts) (`quantity x piece_count`). The [setup quantity](#bom-line-items) and [attrition](#bom-line-items) of any upstream sub-assemblies are not included in the calculation.
+
+#### Behavior
+
+- Sub-assembly line items are loaded using the same sort order as the top-level BOM.
+- Table filters are only applied to the top-level line items. When a sub-assembly is expanded, its entire BOM is displayed.
+- Any expanded sub-assemblies are collapsed when the table is reloaded - for example when changing the page, search term, sort order or table filters.
+- Sub-assemblies cannot be expanded while the BOM is in [editing mode](#editing-mode). To edit the line items of a sub-assembly, navigate to the sub-assembly part and edit its BOM directly.
+- Sub-assembly line items are not included when [exporting](../concepts/data_export.md) the table data. To export a complete multi-level BOM, use the [BOM Exporter](../plugins/builtin/bom_exporter.md) plugin.
+
+!!! tip "User Setting"
+    Display of sub-assemblies within the BOM table can be disabled via the [Show Subassemblies in BOM table](../settings/user.md#display-settings) user setting.
 
 ## BOM Validation
 

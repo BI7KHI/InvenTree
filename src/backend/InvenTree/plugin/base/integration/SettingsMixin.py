@@ -6,6 +6,7 @@ from django.db.utils import OperationalError, ProgrammingError
 
 import structlog
 
+from InvenTree.exceptions import log_error
 from plugin import PluginMixinEnum
 
 logger = structlog.get_logger('inventree')
@@ -55,12 +56,16 @@ class SettingsMixin:
         registry.mixins_user_settings = {}
 
         for slug, plugin in plugins:
-            if plugin.mixin_enabled(PluginMixinEnum.SETTINGS):
-                plugin_setting = plugin.settings or {}
-                registry.mixins_settings[slug] = plugin_setting
+            # A single broken plugin must not prevent activation of the others
+            try:
+                if plugin.mixin_enabled(PluginMixinEnum.SETTINGS):
+                    plugin_setting = plugin.settings or {}
+                    plugin_user_setting = plugin.user_settings or {}
 
-                plugin_user_setting = plugin.user_settings or {}
-                registry.mixins_user_settings[slug] = plugin_user_setting
+                    registry.mixins_settings[slug] = plugin_setting
+                    registry.mixins_user_settings[slug] = plugin_user_setting
+            except Exception:
+                log_error('activate_settings', plugin=slug)
 
     @classmethod
     def _deactivate_mixin(cls, registry, **kwargs):
@@ -100,8 +105,8 @@ class SettingsMixin:
             value: The value to be set for the setting
             user: The user who is making the change (optional)
         """
+        from plugin import registry
         from plugin.models import PluginSetting
-        from plugin.registry import registry
 
         try:
             plugin = registry.get_plugin_config(self.plugin_slug(), self.plugin_name())
@@ -145,8 +150,8 @@ class SettingsMixin:
             value: The value to be set for the user setting
             user: The user for which the setting is to be set
         """
+        from plugin import registry
         from plugin.models import PluginUserSetting
-        from plugin.registry import registry
 
         try:
             plugin = registry.get_plugin_config(self.plugin_slug(), self.plugin_name())

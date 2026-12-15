@@ -2,6 +2,8 @@
 title: Helper Functions
 ---
 
+## Report Helper Functions
+
 Some common functions are provided for use in custom report and label templates. To include these, load the `report` functions at the start of the template:
 
 ```html
@@ -13,6 +15,26 @@ Some common functions are provided for use in custom report and label templates.
 
 !!! tip "Use the Source, Luke"
     To see the full range of available helper functions, refer to the source file [report.py]({{ sourcefile("src/backend/InvenTree/report/templatetags/report.py") }}) where these functions are defined!
+
+## Raising Template Errors
+
+Use `raise_error` to stop rendering a report or label template with an actionable error message. The message is required and can be a quoted string or a template variable.
+
+::: report.templatetags.report.raise_error
+    options:
+        show_docstring_description: false
+        show_source: False
+
+```html
+{% raw %}
+{% load report %}
+{% if not stock_item.serial %}
+    {% raise_error "Serial number is required for this label" %}
+{% endif %}
+{% endraw %}
+```
+
+The tag raises a validation error. For labels, how this error affects printing depends on the printing plugin. See [label validation](./labels.md#validating-label-data) for sheet and batch behavior.
 
 ## Assigning Variables
 
@@ -79,6 +101,52 @@ To return an element corresponding to a certain key in a container which support
 </ul>
 {% endraw %}
 ```
+
+## Session Variables
+
+Variables assigned with the `as` keyword (as described above) are only visible within the template block they were assigned in - for example, a variable assigned inside a `{% raw %}{% for %}{% endraw %}` loop is not visible once the loop ends. This makes it awkward to accumulate a value (such as a running total) across a loop.
+
+To get around this, the `set_var` and `get_var` functions can be used to store and retrieve a named variable which remains visible for the remainder of the current report or label render, regardless of which template block it was set within:
+
+### set_var
+
+Assign a value to a named variable within the current rendering context. This variable will remain accessible for the remainder of the report or label render, regardless of which template block it was set within.
+
+::: report.templatetags.report.set_var
+    options:
+        show_docstring_description: false
+        show_source: False
+
+### get_var
+
+Retrieve the value of a named variable previously stored with `set_var`. If the variable has not been set, a backup value can be provided.
+
+::: report.templatetags.report.get_var
+    options:
+        show_docstring_description: false
+        show_source: False
+
+#### Example
+
+```html
+{% raw %}
+{% load report %}
+
+{% set_var "total" 0 %}
+
+{% for line in lines %}
+    {% get_var "total" as total %}
+    {% add total line.quantity as new_total %}
+    {% set_var "total" new_total %}
+{% endfor %}
+
+{% get_var "total" as final_total %}
+Total quantity: {{ final_total }}
+{% endraw %}
+```
+
+!!! info "Isolated per Render"
+    The variables stored with `set_var` are private to the report or label instance currently being rendered. They are reset for every instance, and are never shared between reports, requests, or users.
 
 ## Database Helpers
 
@@ -149,6 +217,9 @@ The `filter_db_model` function allows for filtering of a database model based on
     options:
         show_docstring_description: false
         show_source: False
+
+!!! warning "Restricted Data"
+    While a template renders, tables holding sensitive information - such as user sessions, API tokens, outbound emails, plugin settings and social / OAuth / MFA data - are blocked. Access raises a permission error. This is defence-in-depth only: it works on whole tables, and templates remain [trusted](../concepts/threat_model.md).
 
 #### Example
 
@@ -311,6 +382,22 @@ Return a string with the first character of each word converted to uppercase and
 
 A number of helper functions are available for formatting numbers in a particular way. These can be used to format numbers according to a particular number of decimal places, or to add leading zeros, for example.
 
+### Regional formatting
+
+InvenTree's number, currency, date and time helpers resolve their locale in this order:
+
+1. An explicit `locale=` argument.
+2. The regional locale of the user generating the report or label.
+3. The global `REGIONAL_LOCALE` setting.
+4. The server's `LANGUAGE_CODE`, then `en-US` if unavailable or invalid.
+
+This also applies to background rendering jobs; jobs without a user inherit the system setting. Locale tags such as `en-NL` and `en_NL` are accepted. Unsupported tags raise a validation error when supplied explicitly. Existing explicit formatting arguments retain their precedence. Currency codes and currency conversion are unchanged.
+
+The legacy `inventree_extras` `decimal` and `render_date` tags respect explicitly configured user/system regional locales. With neither configured, they retain their previous decimal and ISO date output for compatibility.
+
+!!! note "Django template filters"
+    Django's built-in `|date` and `|localize` filters remain tied to Django's active translation language. Use InvenTree's formatting helpers when output must follow the regional locale. This change covers reports and labels; per-recipient regional formatting of notification emails is outside this scope.
+
 ### format_number
 
 The helper function `format_number` allows for some common number formatting options. It takes a number (or a number-like string) as an input, as well as some formatting arguments. It returns a *string* containing the formatted number:
@@ -411,7 +498,7 @@ Both functions resolve their output using the following priority order:
 
 1. **`fmt=` argument** — a [strftime format string](https://docs.python.org/3/library/datetime.html#format-codes). When provided, this takes full priority; `locale` and `date_format` are ignored.
 2. **`locale=` argument** — when no `fmt` is given, Babel formats the value using the style set by `date_format` (default `medium`).
-3. **Server `LANGUAGE_CODE`** — used as the locale when no `locale=` argument is supplied.
+3. **Regional preference** — the user/system locale, falling back to server `LANGUAGE_CODE` and then `en-US`; see [regional formatting](#regional-formatting).
 
 #### Date Format Styles
 
@@ -439,7 +526,7 @@ The exact output varies by locale — the table above uses `en-us`.
 {% raw %}
 {% load report %}
 
-<!-- Default: medium style, locale from LANGUAGE_CODE -->
+<!-- Default: medium style, resolved regional locale -->
 {% format_date my_date %}
 <!-- output (en-us): Jan 12, 2025 -->
 
@@ -475,7 +562,7 @@ The exact output varies by locale — the table above uses `en-us`.
 {% raw %}
 {% load report %}
 
-<!-- Default: medium style, locale from LANGUAGE_CODE -->
+<!-- Default: medium style, resolved regional locale -->
 {% format_datetime my_datetime %}
 <!-- output (en-us): Jan 12, 2025, 2:30:00 PM -->
 
